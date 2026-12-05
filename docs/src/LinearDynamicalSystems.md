@@ -557,6 +557,57 @@ prior. `loglikelihood` is the plug-in one at the mean `A`, and
 these fits use the per-trial mean pass (the batched one has no term for `A`'s
 uncertainty).
 
+## [A held nuisance block](@id nuisance-block)
+
+Recordings often carry a second process that is not of interest but is as
+autocorrelated as the signal: ambient interference in MEG, for example, which a
+recording of the empty room measures on its own. A linear dynamical system has
+no way to tell such a process from the signal (both are dynamics), so its
+latents keep it. A [`NuisanceLDS`](@ref) adds it as a second block of latents
+whose parameters are fitted beforehand and held:
+
+```math
+\begin{aligned}
+y_t &= C x_t + C_n z_t + d + v_t, & v_t &\sim \mathcal N(0, R)\\
+x_{t+1} &= A x_t + b + B u_t + L \nu_t + w_t, & w_t &\sim \mathcal N(0, Q)\\
+z_{t+1} &= A_n z_t + b_n + \nu_t, & \nu_t &\sim \mathcal N(0, s\,Q_n)
+\end{aligned}
+```
+
+```julia
+room = LinearDynamicalSystem(room_state, room_emission)
+fit!(room, y_room)                          # the recording without the signal
+block = NuisanceBlock(room)                 # its C, A, b, Q; stationary start
+model = NuisanceLDS(lds, block; fit_scale=true)
+trace = fit!(model, y)                      # fits `lds` in place
+out = smooth(model, y)                      # out.x, out.z, out.nuisance = C_n z
+```
+
+`lds` is any Gaussian LDS with a `GaussianObservationModel` or a constrained or
+kernel-prior emission. The E-step is the smoother of the joint model of
+``[x; z]``; the M-step is `lds`'s own, on the sufficient statistics of
+``y - C_n z``, so its priors, held parameters and gauge apply as they do
+without the block, and after the fit `lds` holds the signal's parameters with
+the nuisance process taken out of its latents. The block's ``C_n``, ``A_n``,
+``b_n`` and ``Q_n`` are never written. Two things about it can be fitted:
+
+- `fit_scale`: ``s``, one scale on the block's process noise and initial
+  covariance, for a nuisance whose amplitude in the data differs from its
+  amplitude in the recording the block came from;
+- `fit_cross`: ``L``, a regression of the signal's process noise on the
+  nuisance's, which is a cross block ``s L Q_n`` of the joint process-noise
+  covariance (`lds`'s `Q` is then the conditional one).
+
+The split between the two blocks is identified by the held parameters alone:
+a signal model with enough latents can describe the nuisance itself, and then
+the likelihood does not say which block holds it. So by default the scale is
+held (the nuisance has the amplitude it had in the recording the block came
+from) and the processes are independent (``L = 0``).
+[`nuisance_cross`](@ref) reports the cross block a full process-noise M-step
+would give, as covariances and canonical correlations between the two blocks'
+innovations: at the generating parameters it is zero up to sampling error, so
+it tests the independence without giving it up.
+
 ## Several observation models at once
 
 One latent process can be measured in more than one way — spike counts *and*

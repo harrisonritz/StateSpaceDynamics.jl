@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **A held nuisance block beside a Gaussian LDS**: `NuisanceBlock` (a loading,
+  dynamics and process noise fitted beforehand, for example to an empty-room
+  recording) and `NuisanceLDS(lds, block)`, the model `y = C x + C_n z + d + v`
+  with block-diagonal dynamics. `fit!` runs the smoother of the joint model of
+  `[x; z]` and `lds`'s own M-step on the sufficient statistics of `y − C_n z`,
+  so a constrained or kernel-prior emission, priors on `Q`, `A` and `B`, held
+  parameters and the gauge step work as they do without the block; the block is
+  never written. `fit_scale` fits one scale on the block's process noise,
+  `fit_cross` a cross block of the process-noise covariance (off by default),
+  and `nuisance_cross` reports that block's score statistic. `smooth` returns
+  the two blocks' latents and the nuisance's part of the observations;
+  `joint_model` the Gaussian LDS of the stacked latents.
 - **A block-diagonal observation noise**: `R_blocks` (index vectors
   partitioning the observations) on `GaussianObservationModel` and on the
   constrained and kernel-prior Gaussian emissions, beside `R_diagonal`. The `R`

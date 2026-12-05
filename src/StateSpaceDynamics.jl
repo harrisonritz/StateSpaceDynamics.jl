@@ -84,6 +84,7 @@ include("lds/fit_spline_composite.jl")  # ... and for warped members of a compos
 include("lds/fit_PLDS.jl")
 include("lds/gaussian_variational.jl")
 include("lds/affine_gauge.jl")
+include("lds/nuisance_block.jl")      # a held nuisance block beside a Gaussian LDS
 include("lds/fit_SLDS.jl")
 include("lds/fit_slds_spline.jl")       # ... and for a warped emission in an SLDS
 
@@ -127,6 +128,7 @@ export kernel_unit_steps
 export ConstrainedGaussianObservationModel, KernelGaussianObservationModel
 export ConstrainedKernelGaussianObservationModel, StructuredGaussianObservationModel
 export LoadingPosterior, emission_posterior
+export NuisanceBlock, NuisanceLDS, joint_model, nuisance_cross
 
 # Monotonic rational-quadratic splines (the normalizing-flow layer of a
 # `SplineGaussianObservationModel`; usable on their own).

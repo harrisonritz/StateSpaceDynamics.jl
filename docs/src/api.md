@@ -59,6 +59,23 @@ kernel_evidence
 kernel_unit_steps
 ```
 
+## A held nuisance block
+
+A Gaussian LDS with a second, held block of latents beside it (a process fitted
+beforehand to a recording without the signal). See
+[A held nuisance block](@ref nuisance-block) for the model.
+
+```@docs
+NuisanceBlock
+NuisanceLDS
+joint_model
+nuisance_cross
+fit!(model::NuisanceLDS{T}, y::StateSpaceDynamics.Observations{T}) where {T<:Real}
+smooth(model::NuisanceLDS{T}, y) where {T<:Real}
+elbo(model::NuisanceLDS{T}, y) where {T<:Real}
+loglikelihood(model::NuisanceLDS{T}, y::StateSpaceDynamics.Observations{T}) where {T<:Real}
+```
+
 ## Monotonic splines
 
 The normalizing-flow layer of a [`SplineGaussianObservationModel`](@ref): a
