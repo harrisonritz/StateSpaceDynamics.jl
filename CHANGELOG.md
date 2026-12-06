@@ -20,6 +20,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `nuisance_cross` reports that block's score statistic. `smooth` returns
   the two blocks' latents and the nuisance's part of the observations;
   `joint_model` the Gaussian LDS of the stacked latents.
+- **A nuisance block from an empty room, with its dynamics fitted under the
+  room's prior**: `nuisance_room(Y, m)` returns a `NuisanceBlock` whose loading
+  is the recording's `m` leading spatial modes (the SSP vectors in the model's
+  coordinates) and whose dynamics are a VAR(1) fitted to their latents, and a
+  `NuisancePrior`: the same transitions' sufficient statistics as a conjugate
+  matrix-normal–inverse-Wishart prior, scaled by `weight`.
+  `NuisanceLDS(...; fit_dynamics=true, prior)` fits the block's `A`, `b` and
+  `Q` by their MAP under it (the loading stays held), and the bound adds the
+  prior's log density. Not with `fit_scale` or `fit_cross`.
 - **A block-diagonal observation noise**: `R_blocks` (index vectors
   partitioning the observations) on `GaussianObservationModel` and on the
   constrained and kernel-prior Gaussian emissions, beside `R_diagonal`. The `R`

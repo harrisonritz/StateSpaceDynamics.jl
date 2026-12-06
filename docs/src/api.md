@@ -68,6 +68,8 @@ beforehand to a recording without the signal). See
 ```@docs
 NuisanceBlock
 NuisanceLDS
+NuisancePrior
+nuisance_room
 joint_model
 nuisance_cross
 fit!(model::NuisanceLDS{T}, y::StateSpaceDynamics.Observations{T}) where {T<:Real}

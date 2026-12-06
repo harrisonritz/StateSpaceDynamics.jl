@@ -16,7 +16,8 @@ gauges, inputs and a held-out score are covered.
     G = randn(rng, r, n)
     v = 0.5 .+ rand(rng, n)
     block = repeat(1:3; inner=4)
-    names = ["a", "b", "c"]
+    # not `names`: on Julia 1.10 that assigns to the imported Base.names
+    labels = ["a", "b", "c"]
     indicator(cols) = sparse(reshape(Float64.(in(cols).(1:n)), :, 1))
     function local_factor(cols)
         F = zeros(n, 2)
@@ -45,18 +46,24 @@ gauges, inputs and a held-out score are covered.
             CorrelationFamily(
                 [indicator(1:4), indicator(5:8), indicator(9:12)];
                 type=:parcel,
-                names,
+                names=labels,
                 groups=["n1", "n1", "n2"],
             ),
             CorrelationFamily(
                 [local_factor(1:4), local_factor(5:8), local_factor(9:12)];
                 type=:geo,
-                names,
+                names=labels,
                 groups=["n1", "n1", "n2"],
             ),
         ]
         structure = ScaleCorrelation(
-            G, v, block; names, type=:parcel_scale, groups=["n1", "n1", "n2"], families
+            G,
+            v,
+            block;
+            names=labels,
+            type=:parcel_scale,
+            groups=["n1", "n1", "n2"],
+            families,
         )
         pooled = Dict(
             :parcel_scale => :hierarchical,
