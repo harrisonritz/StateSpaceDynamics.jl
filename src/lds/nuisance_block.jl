@@ -145,8 +145,9 @@ function NuisancePrior(
     XX::AbstractMatrix{T}, XY::AbstractMatrix, YY::AbstractMatrix, n::Real; weight::Real=1
 ) where {T<:Real}
     m = size(YY, 1)
-    size(XX) == (m + 1, m + 1) && size(XY) == (m + 1, m) && size(YY) == (m, m) ||
-        throw(DimensionMismatch("a nuisance prior's XX, XY, YY must be (m+1)², (m+1)×m, m²"))
+    size(XX) == (m + 1, m + 1) && size(XY) == (m + 1, m) && size(YY) == (m, m) || throw(
+        DimensionMismatch("a nuisance prior's XX, XY, YY must be (m+1)², (m+1)×m, m²")
+    )
     (isfinite(weight) && weight >= 0) ||
         throw(ArgumentError("a nuisance prior's weight must be finite and nonnegative"))
     (isfinite(n) && n >= 0) || throw(ArgumentError("a nuisance prior's n must be ≥ 0"))
@@ -183,11 +184,7 @@ covariance otherwise. `ridge` (relative to the mean variance of `z`) keeps
 the block held as it is.
 """
 function nuisance_room(
-    Y::AbstractMatrix{T},
-    m::Int;
-    segments=[1:size(Y, 2)],
-    weight::Real=1,
-    ridge::Real=1e-8,
+    Y::AbstractMatrix{T}, m::Int; segments=[1:size(Y, 2)], weight::Real=1, ridge::Real=1e-8
 ) where {T<:Real}
     p, n = size(Y)
     1 <= m <= p || throw(ArgumentError("a room block needs 1 ≤ m ≤ $p modes, not $m"))
@@ -328,23 +325,32 @@ function NuisanceLDS(
     m = size(block.C, 2)
     if prior !== nothing
         fit_dynamics || throw(
-            ArgumentError("a nuisance prior is for fit_dynamics=true; a held block has none"),
+            ArgumentError(
+                "a nuisance prior is for fit_dynamics=true; a held block has none"
+            ),
         )
         size(prior.YY) == (m, m) || throw(
-            DimensionMismatch("the nuisance prior is for $(size(prior.YY, 1)) latents, not $m"),
+            DimensionMismatch(
+                "the nuisance prior is for $(size(prior.YY, 1)) latents, not $m"
+            ),
         )
     end
     if fit_dynamics
         fit_scale && throw(
-            ArgumentError("fit_dynamics fits Q, which carries the scale: drop fit_scale")
+            ArgumentError("fit_dynamics fits Q, which carries the scale: drop fit_scale"),
         )
         fit_cross && throw(
-            ArgumentError("fit_dynamics cannot be combined with fit_cross (L ≠ 0 couples them)"),
+            ArgumentError(
+                "fit_dynamics cannot be combined with fit_cross (L ≠ 0 couples them)"
+            ),
         )
     end
     cross = zeros(T, signal.latent_dim, m)
-    converted = prior === nothing ? nothing :
+    converted = if prior === nothing
+        nothing
+    else
         NuisancePrior{T}(prior.XX, prior.XY, prior.YY, T(prior.n))
+    end
     return NuisanceLDS{T,typeof(signal)}(
         signal, block, cross, fit_scale, fit_cross, fit_dynamics, converted
     )
@@ -951,7 +957,8 @@ function parameter_diagnostics(model::NuisanceLDS; posterior=nothing)
         "scale" => _diagnostic_finite(model.block.scale),
         "cross_norm" => _diagnostic_finite(norm(model.cross)),
         "fit_dynamics" => model.fit_dynamics,
-        "spectral_radius" => _diagnostic_finite(maximum(abs, eigvals(model.block.A); init=0.0)),
+        "spectral_radius" =>
+            _diagnostic_finite(maximum(abs, eigvals(model.block.A); init=0.0)),
     )
     return result
 end

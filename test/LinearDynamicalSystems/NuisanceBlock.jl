@@ -458,7 +458,7 @@ end
     truth = nb_truth(nb_state(k), randn(rng, p, k), truth_block)
     ys = rand(rng, truth, fill(60, 30))[2]
     function started()
-        NuisanceBlock(; C=copy(C), A=Matrix(0.3I, m, m), Q=Matrix(1.0I, m, m))
+        return NuisanceBlock(; C=copy(C), A=Matrix(0.3I, m, m), Q=Matrix(1.0I, m, m))
     end
 
     # No prior: the task data alone move the dynamics toward the truth's,
@@ -475,20 +475,23 @@ end
     room_block = NuisanceBlock(; C, A=Matrix(0.5I, m, m), Q=Matrix(0.2I, m, m))
     room = nb_room(StableRNG(44), room_block, 4000)
     _, heavy = nuisance_room(room, m; weight=1e4)
-    model = NuisanceLDS(nb_signal(StableRNG(9), p, k), started(); fit_dynamics=true,
-        prior=heavy)
+    model = NuisanceLDS(
+        nb_signal(StableRNG(9), p, k), started(); fit_dynamics=true, prior=heavy
+    )
     trace = fit!(model, ys; max_iter=30, tol=0.0, progress=false)
     @test nb_nondecreasing(trace)
     # the room's modes are C's, up to a rotation: compare in the sensors
     Cp = pinv(C)
     @test norm(C * model.block.A * Cp - C * room_block.A * Cp) < 0.05
     joint = joint_model(model)
-    @test elbo(model, ys) ≈ loglikelihood(joint, ys) + NBSSD._nuisance_prior_term(model) rtol = 1e-8
+    bound = loglikelihood(joint, ys) + NBSSD._nuisance_prior_term(model)
+    @test elbo(model, ys) ≈ bound rtol = 1e-8
 
     # Each update is the maximiser of the bound plus the prior, given q(z).
     _, light = nuisance_room(room, m; weight=0.05)
-    model = NuisanceLDS(nb_signal(StableRNG(9), p, k), started(); fit_dynamics=true,
-        prior=light)
+    model = NuisanceLDS(
+        nb_signal(StableRNG(9), p, k), started(); fit_dynamics=true, prior=light
+    )
     fit!(model, ys; max_iter=3, tol=0.0, progress=false)
     state = NBSSD._nuisance_fit_state(model, ys)
     NBSSD._nuisance_estep!(state)
@@ -518,10 +521,16 @@ end
     # what it refuses
     sig = nb_signal(StableRNG(9), p, k)
     @test_throws ArgumentError NuisanceLDS(sig, started(); prior=light)
-    @test_throws ArgumentError NuisanceLDS(sig, started(); fit_dynamics=true, fit_scale=true)
-    @test_throws ArgumentError NuisanceLDS(sig, started(); fit_dynamics=true, fit_cross=true)
+    @test_throws ArgumentError NuisanceLDS(
+        sig, started(); fit_dynamics=true, fit_scale=true
+    )
+    @test_throws ArgumentError NuisanceLDS(
+        sig, started(); fit_dynamics=true, fit_cross=true
+    )
     _, three = nuisance_room(randn(rng, p, 500), 3)
-    @test_throws DimensionMismatch NuisanceLDS(sig, started(); fit_dynamics=true, prior=three)
+    @test_throws DimensionMismatch NuisanceLDS(
+        sig, started(); fit_dynamics=true, prior=three
+    )
 end
 
 @testset "NuisanceBlock: construction and what it refuses" begin
