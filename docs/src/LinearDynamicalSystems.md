@@ -588,8 +588,9 @@ kernel-prior emission. The E-step is the smoother of the joint model of
 ``[x; z]``; the M-step is `lds`'s own, on the sufficient statistics of
 ``y - C_n z``, so its priors, held parameters and gauge apply as they do
 without the block, and after the fit `lds` holds the signal's parameters with
-the nuisance process taken out of its latents. The block's ``C_n``, ``A_n``,
-``b_n`` and ``Q_n`` are never written. Two things about it can be fitted:
+the nuisance process taken out of its latents. The block's ``C_n`` is never
+written, nor are ``A_n``, ``b_n`` and ``Q_n`` unless `fit_dynamics` is set.
+Three things about it can be fitted:
 
 - `fit_scale`: ``s``, one scale on the block's process noise and initial
   covariance, for a nuisance whose amplitude in the data differs from its
@@ -597,6 +598,9 @@ the nuisance process taken out of its latents. The block's ``C_n``, ``A_n``,
 - `fit_cross`: ``L``, a regression of the signal's process noise on the
   nuisance's, which is a cross block ``s L Q_n`` of the joint process-noise
   covariance (`lds`'s `Q` is then the conditional one).
+- `fit_dynamics`: ``A_n``, ``b_n`` and ``Q_n`` (the loading stays held), by
+  their MAP under a [`NuisancePrior`](@ref). Not with `fit_scale` or
+  `fit_cross`.
 
 The split between the two blocks is identified by the held parameters alone:
 a signal model with enough latents can describe the nuisance itself, and then
@@ -607,6 +611,30 @@ from) and the processes are independent (``L = 0``).
 would give, as covariances and canonical correlations between the two blocks'
 innovations: at the generating parameters it is zero up to sampling error, so
 it tests the independence without giving it up.
+
+### A block from an empty room, and its dynamics under the room's prior
+
+[`nuisance_room`](@ref) builds the block from a recording of the nuisance
+alone, in the model's coordinates: its loading is the recording's `m` leading
+spatial modes (in MEG, the signal-space projection vectors of the empty room),
+its latents the recording projected on them, and its dynamics a VAR(1) fitted
+to those latents by least squares. It also returns the transitions' sufficient
+statistics as a conjugate (matrix-normal–inverse-Wishart) prior,
+[`NuisancePrior`](@ref): fitting the block's dynamics under it is fitting them
+to the task data and the recording together, the recording counted `weight`
+times.
+
+```julia
+block, prior = nuisance_room(Y_room, 8; segments, weight=1.0)
+model = NuisanceLDS(lds, block; fit_dynamics=true, prior)
+fit!(model, y)                 # fits `lds`, and the block's A, b and Q
+```
+
+With the dynamics fitted, the block can follow interference whose spectrum in
+the task differs from the empty room's, while the room's statistics keep it
+from absorbing the signal: a large `weight` holds the room's dynamics, a small
+one lets the task data decide. The bound `fit!` reports adds the prior's log
+density.
 
 ## Several observation models at once
 

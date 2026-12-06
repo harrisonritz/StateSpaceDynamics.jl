@@ -409,6 +409,121 @@ end
     @test loglikelihood(with_block, ys_test) > loglikelihood(alone, ys_test)
 end
 
+# A room recording of `block` alone: its latents' path through its loading.
+function nb_room(rng, block, n; noise=1e-3)
+    m = size(block.C, 2)
+    z = zeros(m, n)
+    z[:, 1] = cholesky(Symmetric(block.P0)).L * randn(rng, m)
+    LQ = cholesky(Symmetric(block.Q)).L
+    for t in 1:(n - 1)
+        z[:, t + 1] = block.A * z[:, t] .+ block.b .+ LQ * randn(rng, m)
+    end
+    return block.C * z .+ noise .* randn(rng, size(block.C, 1), n)
+end
+
+@testset "NuisanceBlock: a room's SSP modes and VAR" begin
+    rng = StableRNG(41)
+    p, m = 8, 2
+    C = Matrix(qr(randn(rng, p, m)).Q)[:, 1:m] .* [3.0 1.0]  # two modes of unequal power
+    truth = nb_block(rng, p, m; C)
+    Y = nb_room(rng, truth, 6000)
+    block, prior = nuisance_room(Y, m)
+    # the loading spans the room's two modes, orthonormal
+    @test block.C' * block.C ≈ I(m) atol = 1e-10
+    P = block.C * block.C'
+    @test norm(P * C - C) / norm(C) < 1e-3
+    # the dynamics in the sensors are the truth's: C_b A_b C_b' against C A C⁺
+    @test norm(block.C * block.A * block.C' - C * truth.A * pinv(C)) < 0.08
+    @test maximum(abs, eigvals(block.A)) < 1
+    # the prior is the same transitions: its MAP is the block's dynamics
+    W = (prior.XX \ prior.XY)'
+    @test W[:, 1:m] ≈ block.A rtol = 1e-6
+    @test prior.n == 5999
+    half = nuisance_room(Y, m; weight=0.5)[2]
+    @test half.XX ≈ 0.5 .* prior.XX && half.n == 0.5 * prior.n
+    # segments drop the transitions between them
+    two = nuisance_room(Y, m; segments=[1:3000, 3001:6000])[2]
+    @test two.n == 5998
+    @test_throws ArgumentError nuisance_room(Y, p + 1)
+    @test_throws ArgumentError nuisance_room(Y, m; segments=[1:7000])
+end
+
+@testset "NuisanceBlock: the block's dynamics fitted under the room's prior" begin
+    rng = StableRNG(43)
+    p, k, m = 7, 2, 2
+    C = Matrix(qr(randn(rng, p, m)).Q)[:, 1:m] .* 2.0
+    truth_block = NuisanceBlock(;
+        C, A=[0.95 0.1; -0.05 0.8], Q=[0.4 0.05; 0.05 0.3], b=[0.02, -0.01]
+    )
+    truth = nb_truth(nb_state(k), randn(rng, p, k), truth_block)
+    ys = rand(rng, truth, fill(60, 30))[2]
+    function started()
+        NuisanceBlock(; C=copy(C), A=Matrix(0.3I, m, m), Q=Matrix(1.0I, m, m))
+    end
+
+    # No prior: the task data alone move the dynamics toward the truth's,
+    # and the bound (plus nothing) never decreases.
+    model = NuisanceLDS(nb_signal(StableRNG(9), p, k), started(); fit_dynamics=true)
+    trace = fit!(model, ys; max_iter=150, tol=0.0, progress=false)
+    @test nb_nondecreasing(trace)
+    @test elbo(model, ys) ≈ last(trace) rtol = 1e-10
+    @test norm(model.block.A - truth_block.A) < 0.15
+    @test model.block.C == C  # the loading stays held
+
+    # A heavy prior from a room of another process holds the dynamics there;
+    # the bound then adds the prior's log density.
+    room_block = NuisanceBlock(; C, A=Matrix(0.5I, m, m), Q=Matrix(0.2I, m, m))
+    room = nb_room(StableRNG(44), room_block, 4000)
+    _, heavy = nuisance_room(room, m; weight=1e4)
+    model = NuisanceLDS(nb_signal(StableRNG(9), p, k), started(); fit_dynamics=true,
+        prior=heavy)
+    trace = fit!(model, ys; max_iter=30, tol=0.0, progress=false)
+    @test nb_nondecreasing(trace)
+    # the room's modes are C's, up to a rotation: compare in the sensors
+    Cp = pinv(C)
+    @test norm(C * model.block.A * Cp - C * room_block.A * Cp) < 0.05
+    joint = joint_model(model)
+    @test elbo(model, ys) ≈ loglikelihood(joint, ys) + NBSSD._nuisance_prior_term(model) rtol = 1e-8
+
+    # Each update is the maximiser of the bound plus the prior, given q(z).
+    _, light = nuisance_room(room, m; weight=0.05)
+    model = NuisanceLDS(nb_signal(StableRNG(9), p, k), started(); fit_dynamics=true,
+        prior=light)
+    fit!(model, ys; max_iter=3, tol=0.0, progress=false)
+    state = NBSSD._nuisance_fit_state(model, ys)
+    NBSSD._nuisance_estep!(state)
+    function value()
+        state.mom = NBSSD._nuisance_moments(model, state.suf)
+        NBSSD._signal_statistics!(state.suf_s, model, state.suf, state.mom)
+        return NBSSD._nuisance_bound!(state)
+    end
+    NBSSD._update_nuisance_dynamics!(model, state.suf)
+    best = value()
+    nb = model.block
+    for target in (nb.A, nb.b)
+        saved = copy(target)
+        for _ in 1:5
+            target .= saved .+ 1e-3 .* randn(rng, size(target)...)
+            @test value() <= best + 1e-9 * abs(best)
+        end
+        target .= saved
+    end
+    saved = copy(nb.Q)
+    for scale in (0.98, 1.02)
+        nb.Q .= scale .* saved
+        @test value() <= best + 1e-9 * abs(best)
+    end
+    nb.Q .= saved
+
+    # what it refuses
+    sig = nb_signal(StableRNG(9), p, k)
+    @test_throws ArgumentError NuisanceLDS(sig, started(); prior=light)
+    @test_throws ArgumentError NuisanceLDS(sig, started(); fit_dynamics=true, fit_scale=true)
+    @test_throws ArgumentError NuisanceLDS(sig, started(); fit_dynamics=true, fit_cross=true)
+    _, three = nuisance_room(randn(rng, p, 500), 3)
+    @test_throws DimensionMismatch NuisanceLDS(sig, started(); fit_dynamics=true, prior=three)
+end
+
 @testset "NuisanceBlock: construction and what it refuses" begin
     rng = StableRNG(107)
     p, k, m = 6, 2, 2

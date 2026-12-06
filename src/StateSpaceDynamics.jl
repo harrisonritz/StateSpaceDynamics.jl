@@ -128,7 +128,7 @@ export kernel_unit_steps
 export ConstrainedGaussianObservationModel, KernelGaussianObservationModel
 export ConstrainedKernelGaussianObservationModel, StructuredGaussianObservationModel
 export LoadingPosterior, emission_posterior
-export NuisanceBlock, NuisanceLDS, joint_model, nuisance_cross
+export NuisanceBlock, NuisanceLDS, NuisancePrior, joint_model, nuisance_cross, nuisance_room
 
 # Monotonic rational-quadratic splines (the normalizing-flow layer of a
 # `SplineGaussianObservationModel`; usable on their own).
