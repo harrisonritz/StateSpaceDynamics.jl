@@ -112,6 +112,109 @@ function NuisanceBlock(
     return NuisanceBlock(; C, A, Q, b, x0=(I - A) \ b)
 end
 
+"""
+    NuisanceNoisePrior(block; count, start_count=count)
+    NuisanceNoisePrior(; Q, x0, P0, count, start_count)
+
+Priors under which a [`NuisanceLDS`](@ref) fits its block's process noise `Q`,
+initial mean `x0` and initial covariance `P0` to the data it is fitted to
+(`NuisanceLDS(...; noise_prior)`), the loading, the dynamics and the offset
+still held. The priors are centred on the values given (a block's own: the
+estimates from the recording without the signal) and carry that recording's
+weight: `Q ~ IW` with mode `Q` and `count` pseudo-transitions, and `(x0, P0)`
+normal-inverse-Wishart with mode `(x0, P0)` and `start_count` pseudo-trials.
+The updates are the posterior modes given `q(z)`,
+
+    Q  ← (count · Q₀ + Σ E[ν ν']) / (count + n_transitions)
+    x0 ← (start_count · x0₀ + Σ E[z₁]) / (start_count + n_trials)
+    P0 ← (start_count · P0₀ + Σ E[(z₁ − x0)(z₁ − x0)'] + start_count (x0 − x0₀)(x0 − x0₀)')
+         / (start_count + n_trials)
+
+(the prior's degrees of freedom are set so that the counts add as samples do),
+and the bound gains the priors' log densities, so it does not decrease. Large
+counts hold the block; counts near zero leave it to the data, which with at
+least as many signal latents as observations does not identify it.
+"""
+struct NuisanceNoisePrior{T<:Real}
+    Q::Matrix{T}
+    x0::Vector{T}
+    P0::Matrix{T}
+    count::T
+    start_count::T
+end
+
+function NuisanceNoisePrior(; Q::AbstractMatrix{T}, x0::AbstractVector, P0::AbstractMatrix,
+    count::Real, start_count::Real=count) where {T<:Real}
+    (count > 0 && start_count > 0) ||
+        throw(ArgumentError("the nuisance prior's counts must be positive"))
+    (isposdef(Symmetric(Matrix(Q))) && isposdef(Symmetric(Matrix(P0)))) ||
+        throw(ArgumentError("the nuisance prior's Q and P0 must be positive definite"))
+    return NuisanceNoisePrior{T}(Matrix{T}(Q), Vector{T}(x0), Matrix{T}(P0), T(count), T(start_count))
+end
+
+function NuisanceNoisePrior(block::NuisanceBlock; count::Real, start_count::Real=count)
+    return NuisanceNoisePrior(; Q=block.scale .* block.Q, x0=block.x0,
+        P0=block.scale .* block.P0, count, start_count)
+end
+
+function Base.convert(::Type{NuisanceNoisePrior{T}}, p::NuisanceNoisePrior) where {T<:Real}
+    return NuisanceNoisePrior{T}(p.Q, p.x0, p.P0, p.count, p.start_count)
+end
+
+"""
+    NuisanceDynamicsPrior(block; moment, count)
+    NuisanceDynamicsPrior(; A, b, moment, count)
+
+A prior under which a [`NuisanceLDS`](@ref) also fits its block's dynamics `A`
+and offset `b` (`NuisanceLDS(...; noise_prior, dynamics_prior)`), the loading
+still held. With `W = [A b]`, centred on the values given (a block's own: the
+estimates from the recording without the signal),
+
+    W | Q ~ MN(W₀, Q, (count · moment)⁻¹),
+
+the matrix normal that goes with the inverse-Wishart of `noise_prior` on `Q`:
+`moment` is that recording's second moment of the regressor `[z_t; 1]` per
+transition (`(m + 1) × (m + 1)`, positive definite), so the prior is that
+recording's transitions, `count` of them, as pseudo-data. The updates are the
+joint posterior mode given `q(z)`: with `S_ρρ = Σ E[ρ_t ρ_t']`,
+`S_ρz = Σ E[ρ_t z_{t+1}']` for `ρ_t = [z_t; 1]`, and `Λ = count · moment`,
+
+    W ← (W₀ Λ + S_ρz')(Λ + S_ρρ)⁻¹
+    Q ← (count_Q · Q₀ + (W − W₀) Λ (W − W₀)' + Σ E[ν ν']) / (count_Q + n_transitions)
+
+(`ν` the transition residual at the new `W`, `count_Q` the noise prior's), and
+the bound gains the prior's log density. A direction the recording hardly
+visited has a small `moment` and is left to the data: add a ridge to `moment`
+to hold it. Nothing keeps the fitted dynamics stable.
+"""
+struct NuisanceDynamicsPrior{T<:Real}
+    A::Matrix{T}
+    b::Vector{T}
+    moment::Matrix{T}
+    count::T
+end
+
+function NuisanceDynamicsPrior(; A::AbstractMatrix{T}, b::AbstractVector,
+    moment::AbstractMatrix, count::Real) where {T<:Real}
+    m = size(A, 1)
+    (size(A) == (m, m) && length(b) == m && size(moment) == (m + 1, m + 1)) || throw(
+        DimensionMismatch("the dynamics prior needs A m × m, b of length m and a moment (m + 1) × (m + 1)"),
+    )
+    count > 0 || throw(ArgumentError("the dynamics prior's count must be positive"))
+    M = Matrix{T}(Symmetric(Matrix{T}(moment)))
+    isposdef(Symmetric(M)) ||
+        throw(ArgumentError("the dynamics prior's moment must be positive definite"))
+    return NuisanceDynamicsPrior{T}(Matrix{T}(A), Vector{T}(b), M, T(count))
+end
+
+function NuisanceDynamicsPrior(block::NuisanceBlock; moment::AbstractMatrix, count::Real)
+    return NuisanceDynamicsPrior(; A=block.A, b=block.b, moment, count)
+end
+
+function Base.convert(::Type{NuisanceDynamicsPrior{T}}, p::NuisanceDynamicsPrior) where {T<:Real}
+    return NuisanceDynamicsPrior{T}(p.A, p.b, p.moment, p.count)
+end
+
 const _NuisanceSignal{T} = LinearDynamicalSystem{
     T,
     <:GaussianStateModel{T},
@@ -145,6 +248,11 @@ are never written.
   nuisance itself: a signal model with as many latents as observations can, and
   EM then lets `s` shrink while the signal's latents keep the nuisance. Hold
   the scale (the default) with such a model, or fit it with a small one first.
+- `noise_prior`: a [`NuisanceNoisePrior`](@ref): fit the block's `Q`, `x0` and
+  `P0` to the data under priors centred on the recording without the signal
+  (the block is then written: those three, in place). Not with `fit_scale`.
+- `dynamics_prior`: a [`NuisanceDynamicsPrior`](@ref), with `noise_prior`: fit
+  the block's `A` and `b` too, under a prior centred on that recording's.
 - `fit_cross`: fit `L` (`cross`, `k × m`), a regression of the signal's process
   noise on the nuisance's, which makes the joint process-noise covariance
   `[Q + s L Q_n L'  s L Q_n; s Q_n L'  s Q_n]`. `signal.state_model.Q` is then the
@@ -165,6 +273,8 @@ mutable struct NuisanceLDS{T<:Real,L<:LinearDynamicalSystem{T}}
     cross::Matrix{T}
     const fit_scale::Bool
     const fit_cross::Bool
+    const noise_prior::Union{Nothing,NuisanceNoisePrior{T}}
+    const dynamics_prior::Union{Nothing,NuisanceDynamicsPrior{T}}
 end
 
 function NuisanceLDS(
@@ -172,7 +282,29 @@ function NuisanceLDS(
     block::NuisanceBlock{T};
     fit_scale::Bool=false,
     fit_cross::Bool=false,
+    noise_prior::Union{Nothing,NuisanceNoisePrior}=nothing,
+    dynamics_prior::Union{Nothing,NuisanceDynamicsPrior}=nothing,
 ) where {T<:Real}
+    if dynamics_prior !== nothing
+        noise_prior === nothing && throw(
+            ArgumentError("a dynamics prior goes with a noise prior (the block's Q is fitted with its A)"),
+        )
+        size(dynamics_prior.A) == size(block.A) ||
+            throw(DimensionMismatch("the dynamics prior is not the block's size"))
+        fit_cross && throw(
+            ArgumentError("fitted nuisance dynamics are not supported with a fitted cross block"),
+        )
+    end
+    if noise_prior !== nothing
+        fit_scale && throw(
+            ArgumentError("fit either the block's scale or its noise (noise_prior), not both"),
+        )
+        size(noise_prior.Q) == size(block.Q) ||
+            throw(DimensionMismatch("the noise prior is not the block's size"))
+        isempty(signal.state_model.B0) || throw(
+            ArgumentError("a fitted nuisance start is not supported with initial-state inputs (B0)"),
+        )
+    end
     signal isa _NuisanceSignal{T} || throw(
         ArgumentError(
             "a nuisance block needs a GaussianStateModel and a Gaussian, constrained " *
@@ -196,7 +328,15 @@ function NuisanceLDS(
         ),
     )
     cross = zeros(T, signal.latent_dim, size(block.C, 2))
-    return NuisanceLDS{T,typeof(signal)}(signal, block, cross, fit_scale, fit_cross)
+    prior = noise_prior === nothing ? nothing : convert(NuisanceNoisePrior{T}, noise_prior)
+    dynamics = if dynamics_prior === nothing
+        nothing
+    else
+        convert(NuisanceDynamicsPrior{T}, dynamics_prior)
+    end
+    return NuisanceLDS{T,typeof(signal)}(
+        signal, block, cross, fit_scale, fit_cross, prior, dynamics
+    )
 end
 
 _nuisance_dim(model::NuisanceLDS) = size(model.block.C, 2)
@@ -392,7 +532,25 @@ function _nuisance_term(model::NuisanceLDS{T}, suf::SufficientStatistics{T}, mom
     log2π = log(T(2π))
     init = suf.init_n * (m * log2π + logdet(FP)) + tr(FP \ mom.init)
     trans = suf.dyn_n * (m * log2π + logdet(FQ)) + tr(FQ \ mom.νν)
-    return -(init + trans) / 2
+    return -(init + trans) / 2 + _nuisance_log_prior(model, FQ, FP)
+end
+
+# The log density of the block's noise prior at its current values, up to
+# constants: the terms the updates of `_update_nuisance_noise!` maximize with
+# E log p(z).
+function _nuisance_log_prior(model::NuisanceLDS{T}, FQ, FP) where {T}
+    prior = model.noise_prior
+    prior === nothing && return zero(T)
+    nb = model.block
+    δ = nb.x0 .- prior.x0
+    q = prior.count * (logdet(FQ) + tr(FQ \ prior.Q))
+    start = prior.start_count * (logdet(FP) + tr(FP \ prior.P0) + dot(δ, FP \ δ))
+    dynamics = model.dynamics_prior
+    if dynamics !== nothing
+        Δ = hcat(nb.A, nb.b) .- hcat(dynamics.A, dynamics.b)
+        q += dynamics.count * tr(FQ \ (Δ * dynamics.moment * Δ'))
+    end
+    return -(q + start) / 2
 end
 
 # ----------------------------------------------------------------------------
@@ -410,6 +568,52 @@ function _update_nuisance_scale!(
         tr(cholesky(Symmetric(nb.Q)) \ mom.νν) + tr(cholesky(Symmetric(nb.P0)) \ mom.init)
     scale = total / (m * (suf.dyn_n + suf.init_n))
     (isfinite(scale) && scale > 0) && (nb.scale = scale)
+    return nothing
+end
+
+# The block's `Q`, `x0` and `P0` under `noise_prior`, given `q(z)`: the modes of
+# E log p(z) plus the log prior (each closed form; `x0` first, `P0` about it).
+function _update_nuisance_noise!(
+    model::NuisanceLDS{T}, suf::SufficientStatistics{T}, mom
+) where {T}
+    prior = model.noise_prior
+    prior === nothing && return nothing
+    nb = model.block
+    k, m = model.signal.latent_dim, _nuisance_dim(model)
+    n = (k + 1):(k + m)
+    dynamics = model.dynamics_prior
+    W, extra, νν = hcat(nb.A, nb.b), zeros(T, m, m), mom.νν
+    if dynamics !== nothing
+        # the regression of z_{t+1} on [z_t; 1], pooled with the prior's pseudo-data
+        ρ = vcat(n, k + m + 1)
+        XX, XY, YY = suf.dyn_xx[].mat, suf.dyn_xy, suf.dyn_yy[].mat
+        Sρρ, Sρz, Szz = XX[ρ, ρ], XY[ρ, n], YY[n, n]
+        W0 = hcat(dynamics.A, dynamics.b)
+        Λ = dynamics.count .* dynamics.moment
+        W = (W0 * Λ .+ Sρz') / cholesky(Symmetric(Λ .+ Sρρ))
+        all(isfinite, W) || return nothing
+        WS = W * Sρz
+        νν = Szz .- WS .- WS' .+ W * Sρρ * W'
+        Δ = W .- W0
+        extra = Δ * Λ * Δ'
+    end
+    Q = (prior.count .* prior.Q .+ extra .+ νν) ./ (prior.count + suf.dyn_n)
+    z1 = vec(suf.init_xy[1, n])
+    x0 = (prior.start_count .* prior.x0 .+ z1) ./ (prior.start_count + suf.init_n)
+    scatter = suf.init_yy[][n, n] .- x0 * z1' .- z1 * x0' .+ suf.init_n .* (x0 * x0')
+    δ = x0 .- prior.x0
+    P0 = (prior.start_count .* (prior.P0 .+ δ * δ') .+ scatter) ./
+         (prior.start_count + suf.init_n)
+    Q, P0 = (Q .+ Q') ./ 2, (P0 .+ P0') ./ 2
+    (all(isfinite, Q) && isposdef(Symmetric(Q)) && all(isfinite, P0) &&
+     isposdef(Symmetric(P0))) || return nothing
+    if dynamics !== nothing
+        nb.A .= view(W, :, 1:m)
+        nb.b .= view(W, :, m + 1)
+    end
+    nb.Q .= Q
+    nb.x0 .= x0
+    nb.P0 .= P0
     return nothing
 end
 
@@ -631,6 +835,7 @@ function _nuisance_mstep!(state::_NuisanceFitState{T}) where {T}
     _nuisance_gauge_step!(state)
     _update_nuisance_cross!(model, state.suf, state.mom)
     _update_nuisance_scale!(model, state.suf, state.mom)
+    _update_nuisance_noise!(model, state.suf, state.mom)
     return nothing
 end
 
@@ -726,13 +931,21 @@ end
 
 # The held-out monitor's hooks.
 function _param_snapshot(model::NuisanceLDS)
-    return (_param_snapshot(model.signal), copy(model.cross), model.block.scale)
+    nb = model.block
+    return (_param_snapshot(model.signal), copy(model.cross),
+        (nb.scale, copy(nb.Q), copy(nb.x0), copy(nb.P0), copy(nb.A), copy(nb.b)))
 end
 
 function _restore_params!(model::NuisanceLDS, snap::Tuple{Any,Any,Any})
     _restore_params!(model.signal, snap[1])
     copyto!(model.cross, snap[2])
-    model.block.scale = snap[3]
+    nb = model.block
+    nb.scale = snap[3][1]
+    nb.Q .= snap[3][2]
+    nb.x0 .= snap[3][3]
+    nb.P0 .= snap[3][4]
+    nb.A .= snap[3][5]
+    nb.b .= snap[3][6]
     return model
 end
 

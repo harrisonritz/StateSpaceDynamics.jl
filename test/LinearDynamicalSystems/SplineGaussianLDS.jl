@@ -1037,6 +1037,42 @@ function test_spline_R_floor_binds_and_warns()
     return nothing
 end
 
+#=
+A fit is a function of its inputs: two fits from one start agree bit for bit.
+They did not while the warp objective read the unused triangle of `R`'s Cholesky
+factor (`_factor_isdiag`), which left the two tests around this one failing at
+random.
+=#
+function test_spline_fit_is_reproducible()
+    # The diagonal test reads the factor's own triangle, whatever the other holds.
+    for uplo in (:U, :L)
+        F = cholesky(Symmetric(Matrix(Diagonal([1.0, 2.0, 3.0])), uplo))
+        junk = uplo === :U ? (3, 1) : (1, 3)
+        F.factors[junk...] = 0.37
+        @test SSD._factor_isdiag(F)
+        F = cholesky(Symmetric([2.0 0.5 0.0; 0.5 2.0 0.0; 0.0 0.0 1.0], uplo))
+        F.factors[junk...] = 0.0
+        @test !SSD._factor_isdiag(F)
+    end
+
+    p = 4
+    lds_true = sg_true_model(; p=p, seed=18)
+    _, Y = rand(StableRNG(68), lds_true, fill(60, 6))
+    function once()
+        lds = sg_init_model(Y; p=p, seed=18, n_bins=5)
+        el = fit!(lds, Y; max_iter=8, tol=1e-12, progress=false)
+        return el, copy(lds.obs_model.warp.θh), copy(lds.obs_model.C)
+    end
+    first_fit = once()
+    for _ in 1:4
+        again = once()
+        @test again[1] == first_fit[1]
+        @test again[2] == first_fit[2]
+        @test again[3] == first_fit[3]
+    end
+    return nothing
+end
+
 function test_spline_three_dim_observations()
     p, Ti, N = 3, 40, 5
     lds_true = sg_true_model(; p=p, seed=16)

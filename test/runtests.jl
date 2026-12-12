@@ -425,6 +425,7 @@ using SSDTest
                 test_spline_sampling_roundtrip()
                 test_spline_holdout_and_early_stopping()
                 test_spline_rtol_stops_early()
+                test_spline_fit_is_reproducible()
                 test_spline_grouping_is_rejected()
                 test_spline_lqr_state_model_rejected()
                 test_spline_three_dim_observations()

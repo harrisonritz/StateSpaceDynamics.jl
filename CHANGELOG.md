@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **A nuisance block's dynamics fitted under a prior**: `NuisanceDynamicsPrior`
+  and `NuisanceLDS(...; noise_prior, dynamics_prior)`. The block's `A` and `b`
+  are fitted with its `Q` under a matrix-normal inverse-Wishart prior centred
+  on given values, the reference recording's regressor moment and a count
+  making that recording pseudo-data. The joint posterior mode given `q(z)`;
+  the bound gains the prior's log density and does not decrease.
+- **A nuisance block's noise fitted under a prior**: `NuisanceNoisePrior`
+  and `NuisanceLDS(...; noise_prior)`. The block's process noise, initial mean
+  and initial covariance are fitted to the data under priors centred on given
+  values (the estimates from the recording without the signal) with that
+  recording's weight in pseudo-transitions and pseudo-trials; the loading, the
+  dynamics and the offset stay held. Closed-form posterior modes given `q(z)`;
+  the bound gains the priors' log densities and does not decrease.
 - **A held nuisance block beside a Gaussian LDS**: `NuisanceBlock` (a loading,
   dynamics and process noise fitted beforehand, for example to an empty-room
   recording) and `NuisanceLDS(lds, block)`, the model `y = C x + C_n z + d + v`
@@ -389,6 +402,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0.24–0.43 s with global parameters.
 
 ### Fixed
+- **Spline-Gaussian fits are reproducible.** The warp CM-step chose between its
+  two whitening paths with `isdiag` on the raw storage of `R`'s Cholesky factor,
+  whose unused triangle is uninitialized memory, so the same diagonal `R` took
+  either path from one call to the next. The paths agree to rounding, and
+  L-BFGS amplified the difference: two fits from one start drifted apart by
+  1e-2 in the ELBO within three iterations, on one thread as on several. This
+  is what made `test_spline_rtol_stops_early` and
+  `test_spline_three_dim_observations` fail at random. The check now reads the
+  factor's own triangle (`_factor_isdiag`), and
+  `test_spline_fit_is_reproducible` holds fits to bitwise agreement.
 - **The unit-kernel weight step of a Student-t tree has the right gradient.**
   With unit kernels, `K_w = w₀ diag(nugget) + Σ_k w_k K_k`, the nugget
   `1/E[λ_u]` of a Student-t tree; the gradient in the logits took

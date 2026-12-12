@@ -792,6 +792,24 @@ function _spline_emission_means!(
 end
 
 #=
+Whether a Cholesky factor is diagonal, read from the triangle that holds it.
+`F.factors` stores the factor in its `uplo` triangle only; the other triangle is
+whatever the factorization left there (uninitialized memory for a factor of a
+`Symmetric`), so `isdiag(F.factors)` answers differently from one call to the
+next for the same diagonal `R`. The two whitening paths below agree to rounding,
+not bit for bit, and L-BFGS amplifies the difference: two identical fits then
+drift apart within a few iterations.
+=#
+function _factor_isdiag(F::Cholesky)
+    A = F.factors
+    upper = F.uplo == 'U'
+    @inbounds for j in axes(A, 2), i in 1:(j - 1)
+        iszero(upper ? A[i, j] : A[j, i]) || return false
+    end
+    return true
+end
+
+#=
 Objective and gradient of the warp CM-step, in Optim's minimization convention:
 
     f(φ) = ½ Σ_{n,t} Σ_c γ_{c,n,t} ‖L_c⁻¹(g_φ(y) - μ̂_c)‖²  -  Σ log g'  +  ½ λ‖φ‖²
@@ -818,7 +836,7 @@ function _spline_fg!(
     gamma = ctx.gamma
     p = size(ctx.zbuf[1], 1)
     # A diagonal `R` (its Cholesky factor diagonal) whitens by a division.
-    rdiag = [isdiag(F.factors) ? abs2.(diag(F.factors)) : nothing for F in ctx.Rchol]
+    rdiag = [_factor_isdiag(F) ? abs2.(diag(F.factors)) : nothing for F in ctx.Rchol]
 
     tforeach(1:nchunks) do ci
         buf = ctx.bufs[ci]
