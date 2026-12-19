@@ -8,6 +8,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **A switching LDS with a shared constrained or kernel-prior emission, and
+  kernel priors on each regime's dynamics**: `shared_emission_slds(emission,
+  state_models; A, πₖ)` builds an `SLDS` whose regimes hold one
+  `ConstrainedGaussianObservationModel`, `KernelGaussianObservationModel` or
+  `ConstrainedKernelGaussianObservationModel` (one loading, `q(H)`, set of
+  weights and `R`); only the dynamics switch. Each regime's `GaussianStateModel`
+  may carry a `KernelIWPrior` on `Q`, a `KernelMNPrior` on `A` (with its
+  `MNMeanBasis`) and a `KernelInputPrior` on `B`, each with its own posterior.
+  Regimes whose priors hold the same `KernelPrior` object share its weights and
+  trees, fitted to their posterior moments pooled; distinct objects are
+  independent (`regime_priors(prior, K; shared)` makes either; regimes sharing
+  both of `A`'s kernel priors share its mean and one `q(β)`). `fit!` is the
+  SLDS's variational Laplace EM with the kernel LDS's start (`start_rounds`),
+  M-step, `callback(model, iter)` and one gauge step for every regime; each
+  regime's log-density in the discrete update is its expectation under the
+  parameters' posteriors (`q(A_k)`, `q(B_k)`, `q(Q_k)`, `q(H)`). `smooth`,
+  `elbo` and held-out scoring work as for any `SLDS`; `loglikelihood` is the
+  plug-in data-only bound at the posterior means. `kernel_weights`,
+  `kernel_unit_steps`, `dynamics_posterior`, `input_posterior`,
+  `mean_coefficients` and `emission_posterior` take the `SLDS`, and
+  `kernel_priors(slds)` lists every distinct `KernelPrior` with the regimes
+  holding it. With one regime the fit is the kernel LDS's. Not with
+  `depends_on`, boundary factors, inverse-LQR states, a per-regime structured
+  emission, the affine `gauge_*` options or `tied_params` that tie the
+  dynamics.
+
 - **A nuisance block's dynamics fitted under a prior**: `NuisanceDynamicsPrior`
   and `NuisanceLDS(...; noise_prior, dynamics_prior)`. The block's `A` and `b`
   are fitted with its `Q` under a matrix-normal inverse-Wishart prior centred
@@ -402,6 +428,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0.24–0.43 s with global parameters.
 
 ### Fixed
+- The switching smoother's gradient now includes `−Δ_A x_t`, the slope of the
+  transition precision's excess under an uncertain `A`, which its log-density
+  and Hessian already carried (reachable only through the shared-emission
+  `SLDS` added above).
 - **Spline-Gaussian fits are reproducible.** The warp CM-step chose between its
   two whitening paths with `isdiag` on the raw storage of `R`'s Cholesky factor,
   whose unused triangle is uninitialized memory, so the same diagonal `R` took

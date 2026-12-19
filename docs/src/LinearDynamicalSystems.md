@@ -374,8 +374,9 @@ no step.
 
 `loglikelihood` of these models is the Gaussian one at the mean loading: a
 plug-in score that compares with a `GaussianObservationModel` fit. They need a
-`GaussianStateModel`, and are not available in an `SLDS`, in a composite
-emission, or with `depends_on`.
+`GaussianStateModel`, and are not available in a composite emission or with
+`depends_on`; in an `SLDS` they are one emission shared by every regime (see
+[A shared constrained or kernel-prior emission](@ref slds-shared-emission)).
 
 ### Kernel priors on the noise covariances
 
@@ -461,8 +462,9 @@ fixed = GaussianObservationModel(; C=Φ, C_fixed=true, R, d, R_prior)
 `C_fixed=true` holds `C` while `d` and `D` are fitted. With a fixed basis, the
 part of `d` inside the basis's span trades with the latents' mean (`b`,
 `x0`); only the rest is identified. A `KernelIWPrior` needs a
-`GaussianStateModel` and is not available in an `SLDS`, in a composite
-emission, with `depends_on`, with the `gauge_*` options of `fit!` (on `Q`), or
+`GaussianStateModel`; in an `SLDS` it needs a shared constrained or kernel-prior
+emission (see [A shared constrained or kernel-prior emission](@ref slds-shared-emission)).
+It is not available in a composite emission, with `depends_on`, with the `gauge_*` options of `fit!` (on `Q`), or
 with `R_diagonal` (on `R`).
 
 ### A kernel prior on the transitions
@@ -552,8 +554,10 @@ carries their posteriors along. Without a prior on the loading its polish takes
 their terms.
 
 An `A` prior is refused with an `AB_prior` (two priors on `A`), a free `C`, the
-`gauge_*` options, `depends_on`, an `SLDS` and a composite emission; so is a `B`
-prior. `loglikelihood` is the plug-in one at the mean `A`, and
+`gauge_*` options, `depends_on`, an `SLDS` without a shared constrained or
+kernel-prior emission (see
+[A shared constrained or kernel-prior emission](@ref slds-shared-emission)) and a
+composite emission; so is a `B` prior. `loglikelihood` is the plug-in one at the mean `A`, and
 these fits use the per-trial mean pass (the batched one has no term for `A`'s
 uncertainty).
 

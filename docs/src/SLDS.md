@@ -248,6 +248,77 @@ block and the free ones, which is available exactly when its column precision
 ``\Lambda`` does not couple the two. A diagonal ``\Lambda`` always qualifies; one
 that does not throws rather than dropping the cross term.
 
+## [A shared constrained or kernel-prior emission](@id slds-shared-emission)
+
+The constrained and kernel-prior emissions of the LDS
+([Emissions with a kernel prior](@ref)) fit a switching model as one emission
+shared by every regime: only the dynamics switch,
+
+```math
+x_t \mid x_{t-1}, z_t = k \sim \mathcal{N}(A_k x_{t-1} + b_k + B_k u_{t-1}, Q_k), \qquad
+y_t \mid x_t \sim \mathcal{N}(\Phi H x_t + d + D v_t, R), \qquad
+\operatorname{vec} H \sim \mathcal{N}(0, I \otimes \Sigma(w)).
+```
+
+[`shared_emission_slds`](@ref) builds such a model from one emission and `K`
+`GaussianStateModel`s: every regime's `LinearDynamicalSystem` holds the same
+emission object, so there is one loading, one `q(H)`, one set of emission
+weights and one `R` (`R_blocks`, `R_diagonal` and an `R_prior` as in the LDS).
+Each regime's dynamics may carry the kernel priors of the LDS — a
+[`KernelIWPrior`](@ref) on `Q_k`, a [`KernelMNPrior`](@ref) on `A_k` (with its
+[`MNMeanBasis`](@ref)), a [`KernelInputPrior`](@ref) on `B_k` — each with a
+posterior of its own (`q(Q_k)`, `q(A_k)`, `q(B_k)`).
+
+Whether the regimes share a prior's hyperparameters is set per prior, by which
+[`KernelPrior`](@ref) objects their priors hold: the same object is one set of
+weights and trees, fitted each M-step to the regimes' posterior moments pooled
+with their pooled counts (the regimes' `A_k` are `K` draws of one prior, so a
+rarely visited regime stays regularized); distinct objects are independent.
+[`regime_priors`](@ref) makes the `K` copies either way. For `A`, regimes that
+share both kernel priors also share the prior's mean (`m` and one `q(β)` of the
+mean basis).
+
+```julia
+emission = ConstrainedKernelGaussianObservationModel(; basis=Φ, prior=H_prior, H=H0, R=R0,
+                                                     gauge=:moment)
+states = [GaussianStateModel(; A=A0[k], Q=Q0, b=zeros(n), x0=zeros(n), P0=P0,
+                             B=zeros(n, m)) for k in 1:K]
+for (sm, kq, ka, kb) in zip(states,
+                            regime_priors(KernelIWPrior(Q_kernels), K; shared=true),
+                            regime_priors(KernelMNPrior(A_rows, A_cols; mean_basis), K),
+                            regime_priors(KernelInputPrior([B_kernels], [1:m]), K; shared=false))
+    sm.Q_prior, sm.A_prior, sm.B_prior = kq, ka, kb
+end
+slds = shared_emission_slds(emission, states; A=chain, πₖ=fill(1 / K, K))
+
+trace = fit!(slds, y; ux, max_iter=100, smoothing_iters=3, y_test, ux_test,
+             callback=(model, iter) -> false)
+post = smooth(slds, y; ux)                       # q(x), q(z), the bound
+emission_posterior(slds)                         # q(H)
+kernel_weights(slds).regimes[k].A                # regime k's weights (shared: equal)
+kernel_priors(slds)                              # each KernelPrior once, with its regimes
+```
+
+`fit!` is the SLDS's variational Laplace EM with the kernel LDS's start and
+M-step: each regime's log-density in the discrete update is its expectation
+under the parameters' posteriors (the emission's, under `q(H)`, is common to
+the regimes and cancels in `q(z)`; the transitions' under `q(A_k)`, `q(B_k)`
+and `q(Q_k)` do not), the dynamics are fitted per regime from the
+responsibility-weighted statistics with the pooled updates of shared
+hyperparameters, the emission from the statistics of every regime, and one gauge
+step moves every regime together. `callback(model, iter)` runs at every scored
+iterate, before its M-step; returning `true` stops there. The trace is the
+bound, the shared hyperparameters' log-priors counted once.
+`loglikelihood(slds, y)` is the plug-in score: the data-only bound of the
+Gaussian SLDS at the posterior means. Not with `depends_on`, boundary factors,
+inverse-LQR states, a switching (per-regime) structured emission, the affine
+`gauge_*` options or `tied_params` that tie the dynamics.
+
+```@docs; canonical = false
+shared_emission_slds
+regime_priors
+```
+
 ## Post-fit inference
 
 `fit!` returns the ELBO trace; [`smooth`](@ref) returns the posteriors themselves. Once
