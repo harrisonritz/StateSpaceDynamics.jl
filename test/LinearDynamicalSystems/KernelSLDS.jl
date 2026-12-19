@@ -136,7 +136,7 @@ function ks_lds(slds)
     return LinearDynamicalSystem(copies...)
 end
 
-rel(a, b) = maximum(abs, a - b) / max(maximum(abs, b), 1e-12)
+ks_rel(a, b) = maximum(abs, a - b) / max(maximum(abs, b), 1e-12)
 
 @testset "K = 1 reproduces the kernel LDS fit" begin
     rng = MersenneTwister(101)
@@ -175,39 +175,42 @@ rel(a, b) = maximum(abs, a - b) / max(maximum(abs, b), 1e-12)
             @test maximum(abs, collect(trace) - collect(trace_lds)) <=
                 1e-7 * abs(trace_lds[end])
             sm, om = slds.LDSs[1].state_model, slds.LDSs[1].obs_model
-            @test rel(om.C, lds.obs_model.C) < 1e-8
-            @test rel(om.R, lds.obs_model.R) < 1e-8
-            @test rel(om.d, lds.obs_model.d) < 1e-8
-            @test rel(sm.A, lds.state_model.A) < 1e-8
-            @test rel(sm.Q, lds.state_model.Q) < 1e-8
-            @test rel(sm.x0, lds.state_model.x0) < 1e-8
-            q > 0 && @test rel(sm.B, lds.state_model.B) < 1e-8
-            m0 > 0 && @test rel(sm.B0, lds.state_model.B0) < 1e-8
+            @test ks_rel(om.C, lds.obs_model.C) < 1e-8
+            @test ks_rel(om.R, lds.obs_model.R) < 1e-8
+            @test ks_rel(om.d, lds.obs_model.d) < 1e-8
+            @test ks_rel(sm.A, lds.state_model.A) < 1e-8
+            @test ks_rel(sm.Q, lds.state_model.Q) < 1e-8
+            @test ks_rel(sm.x0, lds.state_model.x0) < 1e-8
+            q > 0 && @test ks_rel(sm.B, lds.state_model.B) < 1e-8
+            m0 > 0 && @test ks_rel(sm.B0, lds.state_model.B0) < 1e-8
             if om.posterior !== nothing
-                @test rel(om.posterior.mean, lds.obs_model.posterior.mean) < 1e-8
-                @test rel(om.prior.weights, lds.obs_model.prior.weights) < 1e-7
+                @test ks_rel(om.posterior.mean, lds.obs_model.posterior.mean) < 1e-8
+                @test ks_rel(om.prior.weights, lds.obs_model.prior.weights) < 1e-7
             end
-            sm.Q_prior isa KernelIWPrior &&
-                @test rel(sm.Q_prior.prior.weights, lds.state_model.Q_prior.prior.weights) <
-                    1e-7
+            sm.Q_prior isa KernelIWPrior && @test ks_rel(
+                sm.Q_prior.prior.weights, lds.state_model.Q_prior.prior.weights
+            ) < 1e-7
             if sm.A_prior isa KernelMNPrior
-                @test rel(sm.A_prior.rows.weights, lds.state_model.A_prior.rows.weights) <
-                    1e-7
-                @test rel(sm.A_prior.cols.weights, lds.state_model.A_prior.cols.weights) <
-                    1e-7
-                @test rel(
+                @test ks_rel(
+                    sm.A_prior.rows.weights, lds.state_model.A_prior.rows.weights
+                ) < 1e-7
+                @test ks_rel(
+                    sm.A_prior.cols.weights, lds.state_model.A_prior.cols.weights
+                ) < 1e-7
+                @test ks_rel(
                     dynamics_posterior(sm).var, dynamics_posterior(lds.state_model).var
                 ) < 1e-7
                 if sm.A_prior.mean_basis !== nothing
-                    @test rel(
+                    @test ks_rel(
                         mean_coefficients(sm.A_prior).mean,
                         mean_coefficients(lds.state_model.A_prior).mean,
                     ) < 1e-7
                 end
             end
             if sm.B_prior isa KernelInputPrior
-                @test rel(input_posterior(sm).cov, input_posterior(lds.state_model).cov) <
-                    1e-7
+                @test ks_rel(
+                    input_posterior(sm).cov, input_posterior(lds.state_model).cov
+                ) < 1e-7
             end
         end
     end
@@ -319,8 +322,8 @@ end
     @test wa.regimes[1].Q != wa.regimes[2].Q
     @test wa.regimes[1].A.rows != wa.regimes[2].A.rows
     # one KernelPrior per role when shared; one per regime otherwise
-    names(slds) = sort([(p.name, p.regimes) for p in kernel_priors(slds)])
-    @test names(shared) ==
+    prior_names(slds) = sort([(p.name, p.regimes) for p in kernel_priors(slds)])
+    @test prior_names(shared) ==
         sort([("H", [1, 2]), ("Q", [1, 2]), ("A_rows", [1, 2]), ("A_cols", [1, 2])])
     @test length(kernel_priors(apart)) == 7
     @test kernel_unit_steps(shared) == (; steps=0, capped=0, rejected=0)
