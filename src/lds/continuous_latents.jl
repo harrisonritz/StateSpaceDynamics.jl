@@ -633,20 +633,26 @@ iterations even though nothing was wrong.
 
 `sws` supplies the scratch for the stacked `[A b B]`; pass `nothing` to allocate
 it, which is what callers with no workspace in hand (the SLDS's per-regime prior
-sum) do.
+sum) do. `initial=false` leaves out what belongs to the initial state (the `P0`
+and `x0` priors and the affine gauge's offset), which a switching model shares
+across its regimes and counts once.
 """
 function _state_prior_logdensity(
-    lds::LinearDynamicalSystem{T,S,O}, sws::Union{Nothing,SmoothWorkspace{T}}
+    lds::LinearDynamicalSystem{T,S,O},
+    sws::Union{Nothing,SmoothWorkspace{T}};
+    initial::Bool=true,
 ) where {T<:Real,S<:GaussianStateModel{T},O<:AbstractObservationModel{T}}
     sm = lds.state_model
-    total = sm.gauge === nothing ? zero(T) : sm.gauge.logprior_offset
+    total = (!initial || sm.gauge === nothing) ? zero(T) : sm.gauge.logprior_offset
 
     sm.Q_prior === nothing || (total += _covariance_prior_term(sm.Q, sm.Q_prior))
     sm.A_prior === nothing || (total += _mn_bound(sm.A_prior))
     sm.B_prior === nothing || (total += _input_bound(sm.B_prior))
-    sm.P0_prior === nothing || (total += iw_logprior_term(sm.P0, sm.P0_prior))
-    if sm.x0_prior !== nothing
-        total += mn_logprior_term(_initial_coefficients(sm), sm.P0, sm.x0_prior)
+    if initial
+        sm.P0_prior === nothing || (total += iw_logprior_term(sm.P0, sm.P0_prior))
+        if sm.x0_prior !== nothing
+            total += mn_logprior_term(_initial_coefficients(sm), sm.P0, sm.x0_prior)
+        end
     end
     if sm.AB_prior !== nothing
         W_ab = _dyn_pack_scratch(lds, sws)
@@ -860,13 +866,16 @@ function update_initial_state_covariance!(
 end
 
 function update_A_b!(
-    lds::LinearDynamicalSystem{T,S,O}, suf::SufficientStatistics{T}, sws::SmoothWorkspace{T}
+    lds::LinearDynamicalSystem{T,S,O},
+    suf::SufficientStatistics{T},
+    sws::SmoothWorkspace{T};
+    hyper::Bool=true,
 ) where {T<:Real,S<:GaussianStateModel{T},O<:AbstractObservationModel{T}}
     lds.fit_bool[3] || return nothing
     (
         lds.state_model.A_prior isa KernelMNPrior ||
         lds.state_model.B_prior isa KernelInputPrior
-    ) && return _update_dynamics_posterior!(lds, suf)
+    ) && return _update_dynamics_posterior!(lds, suf; hyper)
     D = lds.latent_dim
     ux_dim = lds.ux_dim
     AB_prior = lds.state_model.AB_prior
@@ -945,9 +954,11 @@ end
 the point `A`) and `q(B)` (or the point `B`), each given the other's mean and
 `E[Q⁻¹]` (the model's `Q`), `b` from its normal equation given both, then the
 priors' means and weights, and `Δ_A` for the next E-step. Without a `B` prior
-`[b B]` are profiled out of `q(A)`, as their flat prior integrates them out. =#
+`[b B]` are profiled out of `q(A)`, as their flat prior integrates them out.
+`hyper=false` leaves the priors' means and weights alone: a switching model
+whose regimes share them moves them once, from every regime's posterior. =#
 function _update_dynamics_posterior!(
-    lds::LinearDynamicalSystem{T,S,O}, suf::SufficientStatistics{T}
+    lds::LinearDynamicalSystem{T,S,O}, suf::SufficientStatistics{T}; hyper::Bool=true
 ) where {T<:Real,S<:GaussianStateModel{T},O<:AbstractObservationModel{T}}
     sm = lds.state_model
     kp, kb = sm.A_prior, sm.B_prior
@@ -983,12 +994,16 @@ function _update_dynamics_posterior!(
             sm.b,
             (suf.dyn_xy[one_, :] .- A * G[1:D, one_] .- B * G[u, one_]) ./ G[one_, one_],
         )
-        kb.iteration += 1
-        _input_update_hyper!(kb; update_trees=kb.iteration % kb.tree_every == 0)
+        if hyper
+            kb.iteration += 1
+            _input_update_hyper!(kb; update_trees=kb.iteration % kb.tree_every == 0)
+        end
     end
     if kp isa KernelMNPrior
-        kp.iteration += 1
-        _mn_update_hyper!(kp; update_trees=kp.iteration % kp.tree_every == 0)
+        if hyper
+            kp.iteration += 1
+            _mn_update_hyper!(kp; update_trees=kp.iteration % kp.tree_every == 0)
+        end
         _mn_refresh_excess!(kp, sm.Q)
     end
     return nothing
@@ -1135,10 +1150,12 @@ or, under a [`KernelIWPrior`](@ref), `E[Q⁻¹]⁻¹` of the variational posteri
 (which also moves the prior's weights).
 
 `N` is the effective count: transitions plus the width of every distinct
-`AB_prior` folded into `S_res` ([`_ab_prior_width`](@ref)).
+`AB_prior` folded into `S_res` ([`_ab_prior_width`](@ref)). `hyper=false` sets a
+`KernelIWPrior`'s posterior without moving its weights, for a switching model
+whose regimes share them ([`_kernel_iw_set_posterior!`](@ref)).
 """
 function _finalize_Q!(
-    lds::LinearDynamicalSystem{T,S,O}, S_res::AbstractMatrix{T}, N::T
+    lds::LinearDynamicalSystem{T,S,O}, S_res::AbstractMatrix{T}, N::T; hyper::Bool=true
 ) where {T<:Real,S<:GaussianStateModel{T},O<:AbstractObservationModel{T}}
     D = lds.latent_dim
     #=
@@ -1156,7 +1173,12 @@ function _finalize_Q!(
         S_res ./= N
     elseif Q_prior isa KernelIWPrior
         # q(Q) = IW(ν + N, Ψ + S); the model holds E[Q⁻¹]⁻¹, then the weights move
-        _kernel_iw_posterior!(lds.state_model.Q, Q_prior, S_res, N)
+        # (`hyper=false`: not here; a switching model moves shared weights once)
+        if hyper
+            _kernel_iw_posterior!(lds.state_model.Q, Q_prior, S_res, N)
+        else
+            _kernel_iw_set_posterior!(lds.state_model.Q, Q_prior, S_res, N)
+        end
         return nothing
     else
         #=
@@ -1177,7 +1199,10 @@ function _finalize_Q!(
 end
 
 function update_Q!(
-    lds::LinearDynamicalSystem{T,S,O}, suf::SufficientStatistics{T}, sws::SmoothWorkspace{T}
+    lds::LinearDynamicalSystem{T,S,O},
+    suf::SufficientStatistics{T},
+    sws::SmoothWorkspace{T};
+    hyper::Bool=true,
 ) where {T<:Real,S<:GaussianStateModel{T},O<:AbstractObservationModel{T}}
     lds.fit_bool[4] || return nothing
     D = lds.latent_dim
@@ -1195,7 +1220,7 @@ function update_Q!(
     u = (D + 2):size(suf.dyn_xx[].mat, 1)
     ΔB = _input_excess(lds.state_model, Symmetric(suf.dyn_xx[].mat[u, u]))
     ΔB === nothing || (S_res .+= ΔB)
-    _finalize_Q!(lds, S_res, T(suf.dyn_n) + T(_ab_prior_width(lds)))
+    _finalize_Q!(lds, S_res, T(suf.dyn_n) + T(_ab_prior_width(lds)); hyper)
     kp isa KernelMNPrior && _mn_refresh_excess!(kp, lds.state_model.Q)
     return nothing
 end
