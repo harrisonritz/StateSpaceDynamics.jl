@@ -1,7 +1,11 @@
 # Group priors across fits: implementation plan
 
-Partial pooling of one parameter block across separately fitted recordings
-(subjects), starting with the dynamics matrix `A` of a kernel-emission LDS.
+Partial pooling of parameters across separately fitted recordings
+(subjects), starting with the dynamics matrix `A` of a kernel-emission LDS,
+through its anatomical mean coefficients. The same pieces serve other prior
+hyperparameters that meet §10's conditions, such as the parcel scales of
+`H`'s spatial prior; the summaries are derived so far for Gaussian blocks
+(`H`, `B`, and `A`'s deviation).
 The statistics live here: the exact curvature of each fit's marginal
 likelihood, the subject summaries, the group solver, the calibration and the
 priors a refit takes. The caller (dynameg) schedules the fits on SLURM and
@@ -21,7 +25,7 @@ One subject `s` is a `ConstrainedKernelGaussianObservationModel` with a
 `KernelMNPrior` on `A` and its `MNMeanBasis`:
 
 ```
-A_s   = m_s I + Σ_p β_{s,p} P_s L_p R_p' H_s + E_s        P_s = (H'H + D)⁻¹ H'
+A_s   = m_s I + Σ_p β_{s,p} P_s L_p R_p' H_s + E_s        P_s = (H'H + Λ_D)⁻¹ H'
 E_s   ~ MN(0, U_s(w_s), V_s(w_s))                          kernels through H
 θ_s   = [m_s; β_s] ∈ R^d                                   d = 1 + coefficients
 θ_s | λ_s ~ N(X_s γ, Ω/λ_s),   λ_s ~ Gamma(ν/2, ν/2)
@@ -30,8 +34,10 @@ E_s   ~ MN(0, U_s(w_s), V_s(w_s))                          kernels through H
 
 - `L_p`, `R_p` are the basis columns whose `coef` is `p`: a coefficient may own
   many columns (a network-level term has one per member parcel).
-- `D` is the latent ridge (`latent_scale`). It transforms as `T⁻ᵀ D T⁻¹` with
-  the latents, so it equals `latent_scale·I` only in the fit's starting frame.
+- `Λ_D` is the latent ridge (`latent_ridge`, from `latent_scale`). It
+  transforms as `T⁻ᵀ Λ_D T⁻¹` with the latents, so it equals
+  `latent_scale·I` only in the fit's starting frame. (`[d D]` below is the
+  emission's offset and feedthrough.)
 - `X_s` is a `d × p` design block per subject. The default is `x_s' ⊗ I_d`
   (the same covariates for every coefficient, `γ` of length `q·d`). A general
   `X_s` allows per-coefficient covariates, such as how well the subject's
@@ -43,8 +49,8 @@ E_s   ~ MN(0, U_s(w_s), V_s(w_s))                          kernels through H
 ridge and the kernels move together (`_gauge_projected_priors!`), and
 `A → TAT⁻¹` has unit Jacobian, so `m` and `β` do not change. No alignment
 between subjects is needed, and the `:moment` gauge step stays on. Pooling
-`E_s`'s weights is phase 2; pooling all of `A` in an aligned frame is a later
-option (§10).
+`E_s`'s weights uses §10's machinery after S6; pooling all of `A` in an
+aligned frame is a later option (§11).
 
 ## 2. Exact marginal likelihood, score and Hessian-vector product
 
@@ -98,6 +104,9 @@ sandwich.
   `ḣ_t = −A'Ω̇ c_t`, `ḣ_{t+1} = Ω̇ c_t`; the normalising constant changes too.
 - Directions in `b`, `B`, `x0` and `B0` change only `h` (no covariance
   tangent). `P0` changes `J_11` only.
+- An emission direction `δC = Φ δH` (for §10's observed tier, S6):
+  `J̇_tt = δC' R⁻¹ C + C' R⁻¹ δC` for every `t`, `ḣ_t = δC' R⁻¹ (y_t − d)`; its
+  score needs the emission's sufficient statistics.
 - Forward: `Ṁ_i = J̇_ii − J̇_{i,i−1} D_i − J_{i,i−1} Ḋ_i`,
   `Ḋ_{i+1} = M_i⁻¹ (J̇_{i,i+1} − Ṁ_i D_{i+1})`.
 - Backward, from `Σ̇_TT = −M_T⁻¹ Ṁ_T M_T⁻¹`:
@@ -134,7 +143,7 @@ summary = mean_summary(cache, F, U, V; nuisance=(:b, :B, :Q, :x0, :B0, :P0),
 ```
 
 `F[:, 1] = vec I` when `mean = :identity` (no `m` column for `:zero`), and
-`F[:, 1+p] = vec(P L_p R_p' H)` with `P = (H'H + D)⁻¹H'` at the fit's own `D`,
+`F[:, 1+p] = vec(P L_p R_p' H)` with `P = (H'H + Λ_D)⁻¹H'` at the fit's own `Λ_D`,
 as `_mn_mean` builds it through `_mean_onehot`. `Π = V⁻¹ ⊗ U⁻¹` is applied
 through its factors and never formed.
 
@@ -172,16 +181,20 @@ natural   r = I θ̃ + a
   over 5 seeds of each seed's largest eigenvalue ratio: 5.6× at SNR 8.4 and
   47× at SNR 0.84; worst seeds 15× and 188×) suggests 10–100 iterations
   *(to check)*.
-- **Conditioned, not integrated:** `Ĥ`, `R`, `d`, `D` and the kernel weights
+- **Conditioned, not integrated:** `Ĥ`, `R`, `[d D]`, `Λ_D` and the kernel weights
   `w_s` (so `U`, `V`). The `Ĥ` approximation is unmeasured for `θ` (§9).
-- **Output** (`MeanSummary`): `θ̃`, `r`, `I`, the coefficient names, the
-  descriptive eigenvalues of `Â*`, and diagnostics: the polish's score norm,
+- **Output** (`MeanSummary`): `θ̃`, `r`, `I`, `a`, the coefficient names,
+  the descriptive eigenvalues of `Â*`, the value of the profiled Laplace
+  objective at the polished point (plug-in NLL, `log N(vec Â*; Fθ̃, Σ_E)` and
+  `log p(ψ*)`; the log-determinant only where computed, dense at `k ≤ 64`),
+  and diagnostics: the polish's score norm,
   the PCG residuals, the leading eigenvalues of `K` in the prior metric, and
   any negative eigenvalues of `I`. `I` is then projected onto the PSD cone
   (negative eigenvalues set to 0, `r` adjusted on the same eigenvectors), so
   `fit_group` always receives a valid surrogate. The summary holds only the
   data term and the subject's own nuisance and deviation priors, never a group
-  prior.
+  prior. `laplace_objective(cache, F, U, V, θ)` evaluates the objective at
+  another `θ`, re-polishing, for dynameg's trust ratio and for V4.
 - **Cost** with `d = 35` and 25 iterations (875 HVPs) on 16 threads, assuming
   20 GFLOP/s per thread and linear scaling *(flop estimate)*: about 0.5 min
   at `k = 64`, 2 min at 128 and 10 min at 256 on the recovery size (560
@@ -219,7 +232,7 @@ exact:
 `info_scale` applies the calibration of §5. Everything is dense in `d` (tens
 to a few hundred): milliseconds for 30 subjects. The low-rank,
 prior-whitened form of resource §5 is needed only for the later frames with
-`d` in the thousands (§10).
+`d` in the thousands (§11).
 
 **Outputs** (`GroupPosterior`):
 
@@ -282,7 +295,7 @@ cross-check.
   update then gives NaN. Test: a seeded `fit!` with `max_iter = 0`
   reproduces the saved prior.
 - [ ] **Public `transform_latents!(lds, T)`** over `_apply_latent_gauge!`, for
-  the gauge-invariance tests (and the aligned frame of §10).
+  the gauge-invariance tests (and the aligned frame of §11).
 
 ## 7. Tests
 
@@ -300,7 +313,7 @@ cross-check.
 - [ ] **V2** (`test/Group/MeanSummary.jl`): the PCG summary against a dense
   `F'ΠF − F'Π(K + Π)⁻¹ΠF` at `k ≤ 8`, and against a dense Laplace that
   includes the log-determinant term; unchanged under a random `T` applied with
-  `transform_latents!` (with `D` carried); unchanged when `MNMeanBasis`'s `sd`
+  `transform_latents!` (with `Λ_D` carried); unchanged when `MNMeanBasis`'s `sd`
   or `tau` change at a fixed point. The given-prior variant goes with §6's
   tests.
 - [ ] **V3** (a script in `docs/dev/group-priors/`, not CI): at `k = 8–16`,
@@ -310,6 +323,21 @@ cross-check.
   has no mode along `T = cI` (the `H` prior is not pushed forward), so the
   Laplace does not exist. Report the slice used. This sizes the one
   approximation of §3 that is not checked elsewhere.
+- [ ] **V4** (a benchmark script, not CI): at `k = 256` on recovery-sized
+  data (560 × 200, until the target size is known), where V2's dense checks
+  are impossible:
+  wall time and PCG iterations of `mean_summary`, and its score against
+  central differences of the re-polished Laplace objective along a few `θ`
+  directions.
+- [ ] **V5** (`test/Group/WeightSummary.jl`): the complete-data tier of
+  `weight_summary` against a dense type-II likelihood at small `r`, `k`; the
+  observed tier against ForwardDiff of a dense reference with `H` integrated
+  by Laplace on the moment-gauge slice; a script reports the gap between the
+  tiers. Also the emission-direction HVP against ForwardDiff.
+- [ ] **V6** (a script, not CI): the rounds (`fit_group`, re-expansion, the
+  refit prior) against HMC on the exact likelihood at `k = 3–8` with 30
+  subjects, `H` integrated or sampled on V3's gauge slice. The main small-`k`
+  check of dynameg's rounds.
 
 ## 8. Files
 
@@ -318,6 +346,8 @@ cross-check.
   `src/stats/sufficient_statistics.jl` (`_tangent_td_stats!`);
 - `src/stats/mean_information.jl` (`mean_design`, `mean_summary`);
 - `src/group/fit_group.jl`, `src/group/calibrate.jl`, `src/group/types.jl`;
+- `src/stats/weight_information.jl` (`weight_summary`), `src/stats/kernel_prior.jl`
+  (given priors on scale–correlation weights);
 - `src/stats/kernel_dynamics_prior.jl` (the given block, `seed!`);
 - `src/lds/fit_kernel_LDS.jl` (`transform_latents!`);
 - tests as in §7; `docs/src/api.md`.
@@ -335,18 +365,129 @@ cross-check.
   1.3–1.5×. This comes from a re-analysis of the same Hessians during the plan
   review. So some overconfidence in `θ` is likely. V3 sizes it, and §5
   corrects it on real fits.
-- **The summary is conditional on `w_s`, `R`, `D`.** A refit re-estimates
+- **The summary is conditional on `w_s`, `R`, `[d D]`, `Λ_D`.** A refit re-estimates
   them under the group prior (dynameg's plan holds them fixed between
   re-expansions for that reason).
 - **`ψ` is profiled, not integrated**, and the log-determinant's dependence
   on `θ` is dropped (§3).
 - **The refit prior is a mean-field cavity** (§4).
+- **Covariance weights** (§10): one-sided likelihoods for weakly seen
+  parcels; the complete-data tier ignores the latents' uncertainty until the
+  sliced observed tier measures it.
 
-## 10. Later
+## 10. Other priors: covariance weights such as `H`'s parcel scales
 
-- Pooling `E_s`'s per-unit weights: per-kernel `prior_mean` / `prior_sd` for
-  scale–correlation priors (today `:flat` types only,
-  `stats/kernel_prior.jl:398`).
+The same three pieces (a subject summary, `fit_group`, a given prior in the
+refit) serve any parameter that:
+
+1. **means the same thing in every subject**: it is defined on shared anatomy
+   (parcels, networks, the whole cortex), it is identified within each
+   subject, and it is either gauge-invariant or fixed by a gauge convention
+   that every pooled subject shares;
+2. **has a summary**: a score and an information matrix of the subject's
+   likelihood for it, with the block it governs integrated out and the
+   subject's other hyperparameters profiled;
+3. **can take a given prior** in SSD.
+
+| parameter | shared meaning | summary | in SSD's refit |
+|---|---|---|---|
+| `A`'s mean coefficients `[m; β]` | gauge-invariant | §3 (mean parameters, `E_s` integrated) | §6 |
+| weights of `A`'s prior (`U`, `V` per parcel) | gauge-invariant (kernels carried); one overall scale moves freely between `U` and `V`, so pool the centred row and column log-profiles and the overall log-scale of `V ⊗ U` | below with `Σ = V(w) ⊗ U(w)` (two-sided; the complete-data diagonalisation to work out) | given prior on sc weights |
+| weights of `H`'s prior (parcel scales, correlation logits, spectral ranges) | fixed by the moment gauge and `k`, after the depth offset below | below, with `H` integrated | given prior on sc weights |
+| weights of `B`'s prior | through `H`, like `A`'s | below (`I ⊗ P K P'`) | given prior |
+| weights of `Q`'s and `R`'s kernel priors | `Q`: through `H`; `R`: source-space kernels | to derive: inverse-Wishart covariances, not Gaussian blocks | given prior |
+| `vec A`, `vec H`, entries of `Q` or `B` | none: the subject's own latent frame | needs alignment (§11) | — |
+| entries of `R`, `[d D]` | none: the subject's own sensors and components | — | — |
+
+**`H`'s parcel scales.** `vec H ~ N(0, I_k ⊗ Σ(w))` is invariant under
+rotations of the latents but not under other changes of scale, because the
+prior is not pushed forward. So `w_H` is defined by the moment gauge (unit
+centred latent second moment): `Σ(w) ≈ E[HH']/k`. Subjects pooled together
+must share the gauge and `k` (the caller's pool groups fix both). That is not
+yet enough. A parcel scale multiplies the subject's own depth profile
+(`s_i² = θ_{b(i)} v_i`, `stats/kernel_scale_correlation.jl:5`), which comes
+from that subject's whitened gain at its head position. So
+`exp(w_{s,u}) = source variance / v̄_{s,u}`, and a head shift changes `v̄`
+parcel by parcel. Pool the physical log-variance
+`ω_{s,u} = w_{s,u} + log v̄_{s,u}` instead: a known per-subject offset `o_s`,
+applied by shifting the centre by `o_s` and `r` by `I o_s`. Alternatively,
+`log v̄_{s,u}` enters `X_s` as a per-parcel column, as the tree's
+`group_mean_depth` regressor does.
+
+**The summary of a covariance weight** is the type-II likelihood with the
+governed block integrated. If the block's likelihood is Gaussian with
+precision `K` about its maximum `Ĥ_ml`, then `Ĥ_ml ~ N(0, I⊗Σ(w) + K⁻¹)`, so
+
+```
+P        = Π_H − Π_H (K + Π_H)⁻¹ Π_H,      Π_H = I ⊗ Σ(w)⁻¹     (K never inverted)
+score_i  = ½ (Ĥ' Π_H ∂ᵢΣ Π_H Ĥ − tr(P ∂ᵢΣ))      Ĥ = (K + Π_H)⁻¹ K Ĥ_ml, the posterior mean
+info_ij  = ½ tr(P ∂ᵢΣ P ∂ⱼΣ)                    expected information of the marginal
+```
+
+with `∂ᵢΣ` short for `I ⊗ ∂Σ/∂wᵢ`, and `P Ĥ_ml = Π_H Ĥ`, so `Ĥ_ml` is never
+needed. The natural parameters `(r, I)` follow as in §3, and `fit_group` takes
+them unchanged. Two tiers:
+
+- **Complete-data tier** (`weight_summary(...; tier=:complete)`): `K` is the
+  precision `q(H)` has with the offset profiled, `K_c = Sxx_c ⊗ Φ'R⁻¹Φ`. `H`
+  is then integrated exactly given the latent moments. At the moment gauge
+  `Sxx_c = n I_k`, so the tier is the likelihood of `k` draws from
+  `N(0, Σ(w) + (n Φ'R⁻¹Φ)⁻¹)`: exact and cheap. It differs from today's
+  `fit_kernel_weights!` curvature (`k` draws from `N(0, Σ(w))`, `H` treated
+  as observed) only where `Σ(w)` is of order `1/n` in whitened units (about
+  1e-5 at the recovery size). So for these weights the main gaps are
+  elsewhere: the latents' uncertainty (the observed tier), the profiling of
+  the other weights, and the shape of the likelihood (below).
+- **Observed tier** (`tier=:observed`): `K` from the emission-direction HVP of
+  §2, profiled over `A`, `b`, `B`, `Q` and the initial state, **on the
+  moment-gauge slice**: the `H`-block directions and the profiled nuisance
+  are constrained so that the centred latent second moment stays `I`
+  (`k(k+1)/2` constraints, as V3). Without the slice the profiled likelihood
+  is flat along `H → H T⁻¹` for every invertible `T`. When `r ≤ k` that is
+  every direction of `vec H`, so `K Ĥ_ml = 0` and the tier is meaningless. On
+  the slice only rotations stay null, and the prior is invariant along them.
+  When `r ≤ k` the tier informs `w` only through the signal covariance `HH'`.
+  The traces come from Hutchinson probes and block PCG preconditioned by the
+  complete-data tier. At `k = 256` the `H` block has `r·k` unknowns, so this
+  tier is for small `k`: to measure the gap to the complete-data tier, with
+  §5's calibration covering it at full size.
+- **Profile the other weights.** Only some types are pooled; the rest
+  (nuisance, global spectral weight and range, correlation and unit-kernel
+  logits) keep their trees. Parcel scales trade off against them, so a pooled
+  type's summary is the Schur complement over the non-pooled weights:
+  `I_p = I_pp − I_po (I_oo + Λ_o)⁻¹ I_op`, and the score likewise, with `Λ_o`
+  those weights' tree precision. The summary records which types were
+  profiled.
+- **Shape.** For well-seen parcels with `k = 256` columns the type-II
+  likelihood in `log θ` is close to quadratic. For weakly seen parcels it is
+  one-sided: as `w_u → −∞` the parcel's contribution vanishes and the
+  likelihood plateaus. A quadratic there either invents curvature or drops
+  the upper bound. So these summaries are re-expanded like §3's, and for
+  parcels whose information falls below a floor the exact per-parcel profile
+  (on a grid, from the complete-data tier) goes to the group step, which
+  integrates those coordinates numerically. At least, they are flagged.
+
+**The group model for `w_H`**: `ω_{s,u} = w̄_u + δ_s + ε_{s,u}`, with `w̄_u`
+the group's parcel map (`γ`), a subject offset `δ_s` for true overall source
+amplitude (a uniform change of gain or noise cancels in the whitened data and
+in `v`), and a parcel deviation `ε`. `ε` keeps the across-parcel correlation
+the model's tree specifies: `Ω = τ_δ² 11' + τ_0² I + Σ_k τ_k² K_k`, with the
+tree's unit kernels `K_k` (distance, contralateral, Matérn, field) from
+`unit_kernels`, or `τ_ε² I` for models without them. With several components
+`τ` is updated by EM with `δ_s` as a latent per subject (each step closed
+form) or by Fisher scoring on the `log τ`, under the `sd_prior`; V1 tests it.
+Student-t subjects as in §4. For the pooled types the group parcel means
+replace the within-subject tree's levels (root and network nesting); network
+structure, if wanted, enters the group model as a component.
+
+**In the refit**: a given dense prior (centre, precision) on a type's
+unconstrained weights in `KernelPrior` for scale–correlation types (today
+`prior_mean`/`prior_sd` work for `:flat` types only,
+`stats/kernel_prior.jl:398`). `_kernel_map!` uses it in place of the tree's
+prior, and `_update_tree!` skips given types.
+
+## 11. Later
+
 - Profiling the overall scale of `Σ_E` inside the summary, instead of
   conditioning on `w_s`.
 - Other frames for `F`: a group parcel × parcel matrix seen through each
@@ -354,27 +495,33 @@ cross-check.
   `k ≲` parcels + inputs, because a parcel anchor has that rank). These need
   `MetricLowRank` (prior-whitened Lanczos, Hutchinson and stochastic Lanczos
   quadrature).
-- Information for `H` (`r × k` entries): Hessian-vector products on
-  caller-named directions.
+- The dense `r·k` information for `H` beyond the HVPs of §2 and §10.
 - The expected-Fisher operator (resource appendix A) for preconditioning or
   input design.
-- Pooling `Q` and `B`.
+- Pooling the entries of `Q` and `B` (needs an aligned frame); their kernel
+  weights are §10's.
 
-## 11. Milestones
+## 12. Milestones
 
 - [ ] S1. Exact NLL and score with the plug-in cache; `transform_latents!`;
   V0 for them.
-- [ ] S2. Joint HVP over `(A, b, B, Q, x0, B0, P0)`; V0 for it; benchmark at
-  `k = 64`.
-- [ ] S3. `mean_design`, `mean_summary` (polish and block PCG); V2; V3.
+- [ ] S2. Joint HVP over `(A, b, B, Q, x0, B0, P0)`; V0 for it; HVP timing at
+  `k = 64` and 256.
+- [ ] S3. `mean_design`, `mean_summary` (polish, block PCG, the objective
+  value and `laplace_objective`); V2; V3; V4.
 - [ ] S4. `fit_group`, `calibrate_summaries`; V1.
-- [ ] S5. The given block on `[m; β]` and `seed!`.
+- [ ] S5. The given block on `[m; β]` and `seed!`; V6.
+- [ ] S6. Covariance weights (§10): `weight_summary` (complete-data tier,
+  then the observed tier on the gauge slice at small `k`, with the
+  emission-direction HVP), profiling of the non-pooled weights, the depth
+  offset, the multi-component `Ω` in `fit_group`, a given prior on
+  scale–correlation weights; V5. First instance: `H`'s parcel scales.
 
 dynameg can use these only after they reach SSD's `dynameg` branch and its
 Manifest is updated (dynameg's plan, step P). If that update changes what an
 existing dynameg fit holds or means, dynameg bumps `CONSTRAINED_VERSION`.
 
-## 12. Decisions log
+## 13. Decisions log
 
 - 2026-12-19: first plan. SSD stays single-fit; curvature by central
   differences. Superseded the same day.
@@ -393,3 +540,18 @@ existing dynameg fit holds or means, dynameg bumps `CONSTRAINED_VERSION`.
   block over `[m; β]`; `seed!` restores the whole prior state including
   `latent_ridge`; calibration scales both natural parameters and acts in both
   directions; corrected prototype numbers; `V3` on a gauge slice.
+- 2026-12-19: the user chose `k = 256` for the first study, a group mean only,
+  and simulations from a ground-truth LDS. Dense checks therefore stay at
+  small `k` in the tests, and `fit_group` is tested mainly with an intercept
+  (it still takes any design). Asked whether other priors can be pooled, for
+  example `H`'s parcel scales: yes, for any hyperparameter on shared anatomy
+  (§10). `H`'s weights are covariance parameters, summarised by the type-II
+  likelihood with `H` integrated, and defined by the moment gauge and `k`.
+- 2026-12-19: after a second review, of the other-priors section: the
+  criteria add identifiability within a subject; `H`'s parcel scales are
+  pooled as physical log-variances (the subject's depth profile is a known
+  offset); the observed tier needs the moment-gauge slice; the complete-data
+  tier differs from today's curvature only where `Σ ~ 1/n`; non-pooled weights
+  are profiled; one-sided likelihoods of weakly seen parcels; `Ω` keeps the
+  tree's unit kernels; summaries for `Q`'s and `R`'s inverse-Wishart priors are
+  still to derive; the latent ridge is written `Λ_D`.
