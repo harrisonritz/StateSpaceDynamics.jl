@@ -1058,6 +1058,18 @@ function gradient!(
         mul!(tmp3, neg_Q_inv, dxt)
         @. grad[:, Tsteps] += w[k, Tsteps] * tmp3
 
+        #= An uncertain A (a `KernelMNPrior`): the expected transition factor at
+        t + 1 adds −½ x_t'Δ_A x_t (already in the factor's log-density and in the
+        `-E[A'Q⁻¹A]` Hessian template), so its slope −Δ_A x_t, at that factor's
+        weight. =#
+        Δ = _dynamics_excess(lds_k.state_model)
+        if Δ !== nothing
+            for t in 1:(Tsteps - 1)
+                mul!(tmp3, Δ, x[:, t])
+                @. grad[:, t] -= w[k, t + 1] * tmp3
+            end
+        end
+
         # `dxt` is free again here, which is what the helper borrows for `r_f`.
         _slds_terminal_gradient!(grad, ws, lds_k, x, view(w, k, :), ux)
     end
@@ -1696,6 +1708,10 @@ function smooth(
         @warn "SLDS smoothing did not converge" iterations smoothing_iters tol newton_unconverged newton_max_iter
     end
 
+    # An unfitted model's dynamics priors start from this data (a no-op for every
+    # model without them; see `_slds_score_start!`).
+    _slds_score_start!(slds, tfs, fb_storage, data, seq_ends, pool)
+
     #=
     Taken per trial and summed here, rather than through `elbo!` /
     `_elbo_grouped!`, which return only the total. Both of those route through
@@ -2112,6 +2128,7 @@ function _slds_fill_logL!(
                     ln_trial,
                     _regime_obs(ws_t, k),
                 )
+                _slds_parameter_offsets!(ll_k, initial_slds.LDSs[k], ux_trial)
                 if tfs !== nothing
                     _add_cov_correction!(
                         ll_k,
@@ -3013,6 +3030,7 @@ function _slds_trial_elbo(
             lognorm_t,
             _regime_obs(slds_ws, k),
         )
+        _slds_parameter_offsets!(ll, slds.LDSs[k], ux_trial)
         for t in 1:Tsteps
             trial_elbo += w[k, t] * ll[t]
         end

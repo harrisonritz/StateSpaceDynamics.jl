@@ -55,8 +55,11 @@ variational bound, which never decreases while the trees are held.
   depends on `H`: each iteration takes the closed-form `H` and then up to
   `loading_iters` gradient steps on the bound with the prior's term in `H`.
 
-Needs a `GaussianStateModel`. Not available in an `SLDS`, a composite emission,
-with `depends_on`, with the affine `gauge_*` options of `fit!` (on `Q`), with
+Needs a `GaussianStateModel`. In an `SLDS` only beside a constrained or
+kernel-prior emission shared by every regime ([`shared_emission_slds`](@ref)):
+on `R` of that emission, or on each regime's `Q` (a prior object and `q(Q_k)` per
+regime, the weights and trees shared or not, [`regime_priors`](@ref)). Not
+available in a composite emission, with `depends_on`, with the affine `gauge_*` options of `fit!` (on `Q`), with
 `R_diagonal` (on `R`), or on `Q` with a free `C` (`C_fixed=false`). Beside a
 kernel prior on the loading, a `Q` prior is seen through the posterior mean of
 `H` (a plug-in: it does not inform `q(H)`, and the bound may dip as `H` moves).
@@ -77,7 +80,9 @@ mutable struct KernelIWPrior{T<:Real,P<:KernelPrior{T}}
     posterior_dof::T
     # the Gaussian terms priced with Σ in the bound being evaluated (transitions
     # or bins, plus a paired matrix-normal prior's width): the training data's,
-    # or a held-out set's while it is scored
+    # or a held-out set's while it is scored. A shared-emission SLDS prices the
+    # data's terms per timestep instead, so its count is the prior's side only
+    # (`_slds_set_prior_counts!`)
     count::T
     iteration::Int
 end
