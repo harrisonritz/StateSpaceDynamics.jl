@@ -169,3 +169,6 @@ its `CONSTRAINED_VERSION` after the `dynameg` branch here moves.
   the caller. The reference curvature is the observed information of the
   marginal log-likelihood, from differences of the Fisher-identity score.
   Nothing here is implemented yet.
+- 2026-12-19: dynameg's first target is the learned-`H` kernel emission, so
+  S1 must cover the structured emission at `C = Φ Ĥ` and S2
+  (`transform_latents!`, `gauge = :none`) comes before S3.
