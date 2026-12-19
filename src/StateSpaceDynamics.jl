@@ -103,6 +103,11 @@ include("lds/slds_sample_boundaries.jl")   # `rand` with boundary factors
 # above, so its signatures need all of their types to exist.
 include("lds/trial_elbo.jl")
 
+# Group priors across fits (docs/dev/group-priors/PLAN.md): the exact marginal
+# curvature of one fit, and summaries of its kernel prior's weights.
+include("lds/marginal_information.jl")
+include("stats/weight_information.jl")
+
 # Errors/Exceptions/Validations
 export validate_SLDS, validate_LDS, validate_probvec
 export DimensionMismatchError, NotPositiveDefiniteError, NotSymmetricError
@@ -129,6 +134,11 @@ export ConstrainedGaussianObservationModel, KernelGaussianObservationModel
 export ConstrainedKernelGaussianObservationModel, StructuredGaussianObservationModel
 export LoadingPosterior, emission_posterior
 export NuisanceBlock, NuisanceLDS, NuisanceNoisePrior, NuisanceDynamicsPrior, joint_model, nuisance_cross
+
+# Group priors across fits (docs/dev/group-priors/PLAN.md)
+export information_cache, marginal_nll, marginal_score, transform_latents!
+export weight_summary, weight_loglik, weight_profile, offset_summary
+export set_given_prior!, clear_given_prior!
 
 # Monotonic rational-quadratic splines (the normalizing-flow layer of a
 # `SplineGaussianObservationModel`; usable on their own).

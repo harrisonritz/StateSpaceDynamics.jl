@@ -649,6 +649,7 @@ using SSDTest
         include("LinearDynamicalSystems/FixedObservationIntercept.jl")
         include("LinearDynamicalSystems/KernelEmissions.jl")
         include("LinearDynamicalSystems/RBlocks.jl")
+        include("LinearDynamicalSystems/MarginalInformation.jl")
         include("LinearDynamicalSystems/NuisanceBlock.jl")
         @testset "Held-out ELBO and early stopping" begin
             test_holdout_non_breaking()
@@ -874,6 +875,7 @@ using SSDTest
         include("KernelPrior/ScaleCorrelation.jl")
         include("KernelPrior/KernelCovariancePrior.jl")
         include("KernelPrior/KernelDynamicsPrior.jl")
+        include("KernelPrior/WeightInformation.jl")
     end
 
     @testset verbose = true "Priors" begin
