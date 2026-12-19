@@ -96,9 +96,10 @@ within-block entries of its unconstrained one, which is its exact maximiser
 given `H`, so the iteration is still an ECM step. One loading `H` is then
 shared by the blocks, and only the latents carry covariance between them.
 
-`d` defaults to zero, `D` to no observation inputs. Not available in a
-switching model, with an `LQRStateModel`, as a member of a composite emission,
-or with `depends_on`.
+`d` defaults to zero, `D` to no observation inputs. In a switching model only
+as one emission shared by every regime ([`shared_emission_slds`](@ref)). Not
+available with an `LQRStateModel`, as a member of a composite emission, or with
+`depends_on`.
 """
 const ConstrainedGaussianObservationModel{T,M,V} = StructuredGaussianObservationModel{
     T,M,V,Matrix{T},Nothing

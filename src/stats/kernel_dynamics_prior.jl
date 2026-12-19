@@ -208,10 +208,13 @@ latents when the fitter changes gauge. This allows more latent states than
 loading-basis dimensions. The default `latent_scale=0` uses the full-column-rank
 projection.
 
-Needs a `GaussianStateModel` without an `AB_prior` (one prior on `A`). Not
-available in an `SLDS`, a composite emission, with `depends_on`, with the
-affine `gauge_*` options of `fit!` or with a free `C`. Beside a kernel prior on
-the loading the kernels are projected through the posterior mean of `H` (a
+Needs a `GaussianStateModel` without an `AB_prior` (one prior on `A`). In an
+`SLDS` only beside a constrained or kernel-prior emission shared by every regime
+([`shared_emission_slds`](@ref)): each regime has its own prior object and
+`q(A_k)`, and regimes may share the weights, trees and mean
+([`regime_priors`](@ref)). Not available in a composite emission, with
+`depends_on`, with the affine `gauge_*` options of `fit!` or with a free `C`.
+Beside a kernel prior on the loading the kernels are projected through the posterior mean of `H` (a
 plug-in: the prior does not inform `q(H)`, and the bound may dip as `H` moves);
 the emission's gauge step carries `q(A)` along. `loglikelihood` is the plug-in
 one at the mean `A`.
@@ -762,7 +765,10 @@ entries (exact given `Â`, `E[Q⁻¹]` and the point `b`), mean-field with `q(A)
 under a `KernelMNPrior` (`sweeps` alternations of the two per M-step), adds
 `B`'s uncertainty to `Q`'s residual scatter and the bound, and updates each
 group's weights given `q(B)` (the group's columns as draws). Not with an
-`AB_prior`, `depends_on`, the affine `gauge_*` options or a free `C`.
+`AB_prior`, `depends_on`, the affine `gauge_*` options or a free `C`. In an `SLDS`
+only beside a constrained or kernel-prior emission shared by every regime
+([`shared_emission_slds`](@ref)), each regime with its own prior object and
+`q(B_k)`; regimes may share the groups' weights ([`regime_priors`](@ref)).
 """
 mutable struct KernelInputPrior{T<:Real}
     const priors::Vector{KernelPrior{T}}

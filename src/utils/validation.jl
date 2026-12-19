@@ -588,16 +588,21 @@ positional `LinearDynamicalSystem` constructor already runs, so it is not
 repeated per call.
 """
 function _validate_slds_structure(slds::SLDS)
-    any(_uses_kernel_noise_or_fixed_loading, slds.LDSs) && throw(
-        ArgumentError(
-            "kernel priors on Q, R or A, and C_fixed, are not available in a switching LDS",
-        ),
-    )
-    any(lds -> lds.obs_model isa StructuredGaussianObservationModel, slds.LDSs) && throw(
-        ArgumentError(
-            "a constrained or kernel-prior emission is not available in a switching LDS"
-        ),
-    )
+    #= A constrained or kernel-prior emission is one object shared by every
+    regime, beside which the regimes' dynamics may carry kernel priors (see
+    `shared_emission_slds`). Without one, kernel priors have no coordinates to
+    live in, and `C_fixed` has no switching M-step. =#
+    if slds.LDSs[1].obs_model isa StructuredGaussianObservationModel
+        _validate_shared_emission_slds(slds)
+    else
+        any(_uses_kernel_noise_or_fixed_loading, slds.LDSs) && throw(
+            ArgumentError(
+                "kernel priors on Q, R, A or B are available in a switching LDS only " *
+                "beside a constrained or kernel-prior emission shared by every regime " *
+                "(shared_emission_slds); C_fixed is not available in a switching LDS",
+            ),
+        )
+    end
     k = size(slds.A, 1)
     D = length(slds.πₖ)
     lds_count = length(slds.LDSs)
