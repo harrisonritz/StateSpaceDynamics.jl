@@ -319,3 +319,18 @@ of the public API and may change between releases.
 ```@docs
 fit!(dl::StateSpaceDynamics.SLDSDiscreteLayer{T}, fb_storage::StateSpaceDynamics.HMMs.ForwardBackwardStorage, obs_seq::AbstractVector) where {T<:Real}
 ```
+
+## Group priors across fits
+
+Tools for pooling parameters across separately fitted recordings
+(`docs/dev/group-priors/PLAN.md`).
+
+### Marginal information
+
+```@docs
+information_cache
+StateSpaceDynamics.MarginalCache
+marginal_nll
+marginal_score
+transform_latents!
+```
