@@ -1,0 +1,6 @@
+Q = I fixed, SNR/channel = 2.17
+MAP: 60 Newton steps, |grad| = 3.3e-06
+restricted to the 3-dim spectral complement: ratios 1.05 1.83 9.99
+marginal on the spectral coordinates: ratios 1.05 1.42 1.77
+m direction vec(I): marginal variance profiled/held = 1.49  (Rayleigh ratio held/profiled = 1.15)
+sym-commutator part: S_A(profiled) eig/max on all 6 commutators: -5.8e-12 9.4e-13 8.1e-12 1.1e-06 1.1e-03 1.4e-03

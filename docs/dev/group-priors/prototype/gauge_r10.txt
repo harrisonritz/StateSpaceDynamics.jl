@@ -1,0 +1,29 @@
+n=3 m=6 p=2, 30 trials x T=50, R held at truth, SNR/channel = 0.70, eig(A) = ComplexF64[-0.355 - 0.332im, -0.355 + 0.332im, 0.9 + 0.0im]
+MLE from the truth: 60 Newton steps, |grad| = 1.1e-06, NLL 26270.9275 -> 26251.9198 (232s)
+full Hessian (48 params): smallest 12 |eig|/max = 2.5e-15 1.9e-14 2.7e-14 3.9e-14 1.9e-13 5.8e-13 7.5e-13 9.7e-13 1.3e-12 1.3e-07 7.6e-06 1.6e-05
+  -> 9 eigenvalues below 1e-8 x max (expected n^2 = 9 gauge directions)
+(f1) Schur onto A, profiling B, C, Q, m1, P1 (pinv of H_rr, rtol 1e-9; H_rr has an n-dim null space, the commutant of A):
+   eig(S_A)/max: -1.4e-11 -9.2e-12 -2.6e-13 2.4e-13 6.4e-12 2.1e-11 3.2e-03 1.5e-02 1.0e+00
+   on the 6-dim commutator subspace: max |Rayleigh|/max = 2.1e-11;  on its 3-dim complement: eig/max = 3.19e-03 1.47e-02 1.00e+00
+   H_rr smallest |eig|/max: 2.4e-13 3.3e-13 3.7e-12 2.7e-06 1.4e-04
+(f2) C held: Hessian over A,B,Q,m1,P1 has eig range [1.414e-02, 1.132e+05] (min/max 1.2e-07)
+     Schur onto A, profiling B, Q, m1, P1 with C held:
+   eig(S_A)/max: 5.9e-05 2.5e-04 6.4e-04 1.3e-03 4.8e-03 1.0e-02 3.8e-02 3.1e-01 1.0e+00
+   on the 6-dim commutator subspace: max |Rayleigh|/max = 2.2e-01;  on its 3-dim complement: eig/max = 1.14e-02 1.00e-01 9.97e-01
+(g) C held: conditional A block H_AA vs Schur complements (ratios >= 1 = precision lost by profiling)
+   profile B, Q, m1, P1:        eig(H_AA, S_A): min 1.077  median 1.700  max 44.009;  tr(S_A^-1)/tr(H_AA^-1) = 11.451
+   profile Q only:              eig(H_AA, S_A): min 1.000  median 1.122  max 5.419;  tr(S_A^-1)/tr(H_AA^-1) = 2.007
+   profile B only:              eig(H_AA, S_A): min 1.000  median 1.283  max 6.710;  tr(S_A^-1)/tr(H_AA^-1) = 1.960
+   profile m1, P1 only:         eig(H_AA, S_A): min 1.000  median 1.007  max 1.143;  tr(S_A^-1)/tr(H_AA^-1) = 1.076
+   profile Q, B:                eig(H_AA, S_A): min 1.055  median 1.656  max 23.324;  tr(S_A^-1)/tr(H_AA^-1) = 5.762
+
+---- C = Φ H, vec H ~ N(0, I_k ⊗ S), Q = I fixed (truth regenerated in the Q = I gauge)
+SNR/channel = 2.17
+MAP from the truth: 60 Newton steps, |grad| = 3.3e-06 (149s)
+full Hessian (39 params): smallest 6 |eig|/max = 5.4e-14 3.8e-13 7.9e-13 3.9e-11 2.5e-08 9.6e-07;  4 below 1e-8 x max (expected n(n-1)/2 = 3)
+(f3) Schur onto A, profiling B, H, m1, P1:
+   eig(S_A)/max: -5.8e-12 9.4e-13 8.1e-12 9.4e-07 5.7e-04 8.2e-04 4.2e-03 7.2e-03 1.0e+00
+   on the 3-dim commutator subspace: max |Rayleigh|/max = 8.1e-12;  on its 6-dim complement: eig/max = 9.41e-07 5.66e-04 8.18e-04 4.20e-03 7.21e-03 1.00e+00
+   on the full 6-dim commutator subspace eig/max: -5.8e-12 9.4e-13 8.1e-12 1.1e-06 1.1e-03 1.4e-03
+     H held (conditional on H): Schur onto A eig/max = 2.4e-04 2.6e-04 1.4e-03 1.8e-03 2.6e-03 4.2e-03 8.2e-03 8.6e-02 1.0e+00
+     H held vs H profiled, on the 6 informed directions: eig ratios 1.03 1.27 2.36 2.87 9.77 1439.27
