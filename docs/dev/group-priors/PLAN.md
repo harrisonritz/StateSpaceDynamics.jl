@@ -324,8 +324,8 @@ cross-check.
   Laplace does not exist. Report the slice used. This sizes the one
   approximation of §3 that is not checked elsewhere.
 - [ ] **V4** (a benchmark script, not CI): at `k = 256` on recovery-sized
-  data (560 × 200, until the target size is known), where V2's dense checks
-  are impossible:
+  data (560 trials × 200 bins, the user's target size), where V2's dense
+  checks are impossible:
   wall time and PCG iterations of `mean_summary`, and its score against
   central differences of the re-polished Laplace objective along a few `θ`
   directions.
@@ -503,19 +503,33 @@ prior, and `_update_tree!` skips given types.
 
 ## 12. Milestones
 
+The two first blocks, `A`'s mean coefficients and `H`'s parcel scales, are
+developed together on one core (the user's choice). Two tracks share S4:
+
 - [ ] S1. Exact NLL and score with the plug-in cache; `transform_latents!`;
   V0 for them.
 - [ ] S2. Joint HVP over `(A, b, B, Q, x0, B0, P0)`; V0 for it; HVP timing at
   `k = 64` and 256.
 - [ ] S3. `mean_design`, `mean_summary` (polish, block PCG, the objective
   value and `laplace_objective`); V2; V3; V4.
-- [ ] S4. `fit_group`, `calibrate_summaries`; V1.
+- [ ] S4. `fit_group` (one or several variance components, Student-t,
+  REML), `calibrate_summaries`; V1.
 - [ ] S5. The given block on `[m; β]` and `seed!`; V6.
-- [ ] S6. Covariance weights (§10): `weight_summary` (complete-data tier,
-  then the observed tier on the gauge slice at small `k`, with the
-  emission-direction HVP), profiling of the non-pooled weights, the depth
-  offset, the multi-component `Ω` in `fit_group`, a given prior on
-  scale–correlation weights; V5. First instance: `H`'s parcel scales.
+- [ ] S6. Covariance weights, complete-data tier (§10), independent of S1–S3:
+  `weight_summary` with the offset profiled, profiling of the non-pooled
+  weights, the depth offset, exact profiles for weakly seen parcels, a given
+  prior on scale–correlation weights; the complete-data part of V5. First
+  instance: `H`'s parcel scales.
+- [ ] S7. The observed tier on the moment-gauge slice, after S2: the
+  emission-direction HVP and the rest of V5, to measure what S6's tier misses
+  at small `k`.
+
+**Cross-block information.** When both blocks are pooled, each summary is
+conditional on the other block's fitted values: the `θ` summary on `Ĥ`
+(through which `H`'s prior acts), the weight summary on the latent moments
+(through which `A` acts). The two group models are fitted separately, so the
+information between `θ` and `w_H` is neglected. V3 and V5 at small `k` can
+measure it.
 
 dynameg can use these only after they reach SSD's `dynameg` branch and its
 Manifest is updated (dynameg's plan, step P). If that update changes what an
@@ -555,3 +569,7 @@ existing dynameg fit holds or means, dynameg bumps `CONSTRAINED_VERSION`.
   are profiled; one-sided likelihoods of weakly seen parcels; `Ω` keeps the
   tree's unit kernels; summaries for `Q`'s and `R`'s inverse-Wishart priors are
   still to derive; the latent ridge is written `Λ_D`.
+- 2026-12-19: the user's answers: both blocks (`A`'s mean coefficients and
+  `H`'s parcel scales) developed together on one core (S6, the complete-data
+  weight tier, runs beside S1–S3; S7, the observed tier, after S2); the
+  target size is the recovery size, 560 trials × 200 bins.
