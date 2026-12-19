@@ -179,10 +179,11 @@ end
             P0=Matrix(1.0I, k, k),
         ),
         GaussianObservationModel(;
-            C=Φ * randn(rng, r, k), R=Matrix(0.5I, p, p), d=zeros(p)
+            C=Φ * randn(rng, r, k), R=Matrix(0.5I, p, p), d=randn(rng, p)
         ),
     )
-    y = rand(rng, truth, fill(40, 5))[2]
+    # ragged trials and an intercept, so the centring and the per-trial E-step run
+    y = rand(rng, truth, [30, 45, 22, 40, 35])[2]
     prior = KernelPrior([
         Kernel(Matrix(1.0I, r, r); name="identity"),
         Kernel(randn(rng, r, 2); name="low", factor=true),
@@ -202,15 +203,22 @@ end
     fit!(lds, y; max_iter=5, progress=false)
 
     ws = weight_summary(lds, y)
-    # the same from the statistics by hand
-    suf, _, _ = WISSD._estep_once(lds, WISSD.Data(lds, y))
-    _, Sxx_c, Sxy_c = WISSD._loading_statistics(lds, suf)
-    A1, weighted = WISSD._basis_precision(lds.obs_model)
-    by_hand = weight_summary(prior, A1, weighted * Sxy_c', Sxx_c)
+    # The same from moments formed here, from the fit's own smoother (which
+    # carries the loading's uncertainty), with the intercept partialled out.
+    xs, Ps = smooth(lds, y)
+    N = sum(size(x, 2) for x in xs)
+    sx = sum(vec(sum(x; dims=2)) for x in xs)
+    sy = sum(vec(sum(yy; dims=2)) for yy in y)
+    Sxx = sum(x * x' + dropdims(sum(P; dims=3); dims=3) for (x, P) in zip(xs, Ps))
+    Sxy = sum(x * yy' for (x, yy) in zip(xs, y))
+    Sxx_c = Sxx - sx * sx' / N
+    Sxy_c = Sxy - sx * sy' / N
+    Ri = inv(lds.obs_model.R)
+    by_hand = weight_summary(prior, Φ' * Ri * Φ, Φ' * Ri * Sxy_c', Sxx_c)
     @test ws.theta == prior.weights
-    @test ws.score ≈ by_hand.score
-    @test ws.information ≈ by_hand.information
-    @test ws.natural ≈ by_hand.natural
+    @test ws.score ≈ by_hand.score rtol = 1e-8
+    @test ws.information ≈ by_hand.information rtol = 1e-8
+    @test ws.natural ≈ by_hand.natural rtol = 1e-8
 
     plain = LinearDynamicalSystem(
         truth.state_model,

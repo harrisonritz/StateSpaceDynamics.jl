@@ -331,6 +331,7 @@ transform_latents!
 ```@docs
 weight_summary
 StateSpaceDynamics.WeightSummary
+StateSpaceDynamics.WeightLabel
 weight_loglik
 weight_profile
 offset_summary

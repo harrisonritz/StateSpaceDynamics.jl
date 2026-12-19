@@ -395,7 +395,9 @@ For a constrained or kernel-prior emission it is the fit's own gauge step
 loading move with the latents). The prior on the loading, `N(0, I ⊗ Σ)`, is
 deliberately not pushed forward: it is the same in every gauge, which is what
 makes the gauge matter. So the plug-in likelihood does not change, but the
-fit's bound does, unless `T` is orthogonal.
+fit's bound does, unless `T` is orthogonal. A masked loading (`H_mask`) is
+refused: `C T⁻¹` leaves the mask, and the kernel priors on the state are then
+in the latents' own coordinates, which the gauge step does not move.
 """
 function transform_latents!(
     lds::LinearDynamicalSystem{R,S,O}, T::AbstractMatrix
@@ -404,6 +406,13 @@ function transform_latents!(
     _has_parameter_dependence(lds.state_model) && throw(
         ArgumentError(
             "transform_latents! does not support parameter groups (`depends_on`)"
+        ),
+    )
+    _latent_coordinates(lds.obs_model) && throw(
+        ArgumentError(
+            "transform_latents! does not support a masked loading (H_mask): C T⁻¹ " *
+            "leaves the mask, and the state's kernel priors are in the latents' " *
+            "coordinates",
         ),
     )
     _apply_latent_gauge!(lds, Tm)

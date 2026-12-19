@@ -299,7 +299,8 @@ cross-check.
 
 ## 7. Tests
 
-- [ ] **V0** (`test/LinearDynamicalSystems/MarginalInformation.jl`): a small
+- [~] **V0** (`test/LinearDynamicalSystems/MarginalInformation.jl`; the NLL
+  and score parts done with S1, the HVP parts wait for S2): a small
   generic dense reference for `J`, `h`, `c` (from `prototype/lds.jl`). NLL
   against `loglikelihood` and the reference; score and HVP for every block,
   mixed blocks included, against ForwardDiff of the reference; trials of
@@ -329,7 +330,8 @@ cross-check.
   wall time and PCG iterations of `mean_summary`, and its score against
   central differences of the re-polished Laplace objective along a few `θ`
   directions.
-- [ ] **V5** (`test/Group/WeightSummary.jl`): the complete-data tier of
+- [~] **V5** (`test/KernelPrior/WeightInformation.jl`; the complete-data
+  tier done with S6): the complete-data tier of
   `weight_summary` against a dense type-II likelihood at small `r`, `k`; the
   observed tier against ForwardDiff of a dense reference with `H` integrated
   by Laplace on the moment-gauge slice; a script reports the gap between the
@@ -506,8 +508,11 @@ prior, and `_update_tree!` skips given types.
 The two first blocks, `A`'s mean coefficients and `H`'s parcel scales, are
 developed together on one core (the user's choice). Two tracks share S4:
 
-- [ ] S1. Exact NLL and score with the plug-in cache; `transform_latents!`;
-  V0 for them.
+- [x] S1. Exact NLL and score with the plug-in cache; `transform_latents!`;
+  V0 for them. (2026-12-19: `information_cache`, `marginal_nll`,
+  `marginal_score` (default `blocks`: every block the model has),
+  `transform_latents!` (refuses a masked loading); tests against ForwardDiff
+  of a dense reference in `test/LinearDynamicalSystems/MarginalInformation.jl`.)
 - [ ] S2. Joint HVP over `(A, b, B, Q, x0, B0, P0)`; V0 for it; HVP timing at
   `k = 64` and 256.
 - [ ] S3. `mean_design`, `mean_summary` (polish, block PCG, the objective
@@ -515,11 +520,16 @@ developed together on one core (the user's choice). Two tracks share S4:
 - [ ] S4. `fit_group` (one or several variance components, Student-t,
   REML), `calibrate_summaries`; V1.
 - [ ] S5. The given block on `[m; β]` and `seed!`; V6.
-- [ ] S6. Covariance weights, complete-data tier (§10), independent of S1–S3:
+- [x] S6. Covariance weights, complete-data tier (§10), independent of S1–S3:
   `weight_summary` with the offset profiled, profiling of the non-pooled
   weights, the depth offset, exact profiles for weakly seen parcels, a given
   prior on scale–correlation weights; the complete-data part of V5. First
-  instance: `H`'s parcel scales.
+  instance: `H`'s parcel scales. (2026-12-19: `weight_summary` (prior or
+  fitted LDS), `weight_loglik`, `weight_profile`, `offset_summary`,
+  `set_given_prior!`/`clear_given_prior!` for any type alone in its tree;
+  tests in `test/KernelPrior/WeightInformation.jl`. The caller computes the
+  depth offset and chooses which weak parcels get exact profiles; the summary
+  returns the information's diagonal to decide.)
 - [ ] S7. The observed tier on the moment-gauge slice, after S2: the
   emission-direction HVP and the rest of V5, to measure what S6's tier misses
   at small `k`.
@@ -573,3 +583,10 @@ existing dynameg fit holds or means, dynameg bumps `CONSTRAINED_VERSION`.
   `H`'s parcel scales) developed together on one core (S6, the complete-data
   weight tier, runs beside S1–S3; S7, the observed tier, after S2); the
   target size is the recovery size, 560 trials × 200 bins.
+- 2026-12-19: S1 and S6 implemented. The one E-step both need is
+  `_estep_once`. `marginal_score`'s default is every block the model has
+  (the spec's tuple named both `x0` and `B0`, which never coexist).
+  `transform_latents!` refuses a masked loading: `C T⁻¹` leaves the mask and
+  the state's kernel priors there are in latent coordinates. A given prior
+  lives in a new `KernelPrior` field and replaces the type's tree prior
+  wherever the weights' Gaussian is formed; that tree is then held.

@@ -273,13 +273,20 @@ end
 
 @testset "transform_latents!" begin
     rng = StableRNG(44)
-    # a plain model, with an inverse-Wishart prior on Q and a matrix-normal one on [C D]
+    # a plain model with every matrix-normal and inverse-Wishart prior: on Q, P0,
+    # [A b B], x0, [C d D] and R
     lds = mi_model(rng; my=0)
-    k = lds.latent_dim
+    k, p, mx = lds.latent_dim, lds.obs_dim, lds.ux_dim
     tsteps = fill(20, 3)
     us, vs, u0 = mi_inputs(rng, lds, tsteps)
     ys = rand(rng, lds, tsteps; ux=us)[2]
-    lds.state_model.Q_prior = IWPrior(; Ψ=Matrix(1.0I, k, k), ν=k + 3.0)
+    sm, om = lds.state_model, lds.obs_model
+    sm.Q_prior = IWPrior(; Ψ=Matrix(1.0I, k, k), ν=k + 3.0)
+    sm.P0_prior = IWPrior(; Ψ=mi_spd(rng, k), ν=k + 2.0)
+    sm.AB_prior = MNPrior(; M₀=randn(rng, k, k + 1 + mx), Λ=mi_spd(rng, k + 1 + mx))
+    sm.x0_prior = MNPrior(; M₀=randn(rng, k, 1), Λ=fill(2.0, 1, 1))
+    om.CD_prior = MNPrior(; M₀=randn(rng, p, k + 1), Λ=mi_spd(rng, k + 1))
+    om.R_prior = IWPrior(; Ψ=Matrix(1.0I, p, p), ν=p + 3.0)
     before_ll = loglikelihood(lds, ys; ux=us)
     before_elbo = elbo(lds, ys; ux=us)
     before = marginal_score(information_cache(lds, ys; ux=us))
@@ -319,4 +326,35 @@ end
         mi_fixed_basis(rng, lds).obs_model,
     )
     @test_throws ArgumentError transform_latents!(with_a, T)
+
+    # initial inputs, with a matrix-normal prior on B0
+    lds0 = mi_model(rng; my=0, q0=2)
+    us0, _, u00 = mi_inputs(rng, lds0, tsteps)
+    ys0 = rand(rng, lds0, tsteps; ux=us0, ux0=u00)[2]
+    lds0.state_model.x0_prior = MNPrior(; M₀=randn(rng, k, 2), Λ=mi_spd(rng, 2))
+    lds0.state_model.P0_prior = IWPrior(; Ψ=mi_spd(rng, k), ν=k + 2.0)
+    ll0 = loglikelihood(lds0, ys0; ux=us0, ux0=u00)
+    elbo0 = elbo(lds0, ys0; ux=us0, ux0=u00)
+    transform_latents!(lds0, randn(rng, k, k) + 2I)
+    @test loglikelihood(lds0, ys0; ux=us0, ux0=u00) ≈ ll0 rtol = 1e-10
+    @test elbo(lds0, ys0; ux=us0, ux0=u00) ≈ elbo0 rtol = 1e-10
+
+    # a masked loading is refused
+    km, pm = 3, 8
+    mask = falses(2km, km)
+    for j in 1:km
+        mask[(2j - 1):(2j), j] .= true
+    end
+    Hm = zeros(2km, km)
+    Hm[mask] .= randn(rng, count(mask))
+    masked = LinearDynamicalSystem(
+        ke_state(km),
+        ConstrainedGaussianObservationModel(;
+            basis=Matrix(qr(randn(rng, pm, 2km)).Q)[:, 1:(2km)],
+            H=Hm,
+            R=Matrix(1.0I, pm, pm),
+            H_mask=mask,
+        ),
+    )
+    @test_throws ArgumentError transform_latents!(masked, Matrix(qr(randn(rng, km, km)).Q))
 end
