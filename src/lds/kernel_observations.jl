@@ -580,6 +580,11 @@ priors' terms in `H`. Starting from the better of the current loading and the
 closed-form `H` (the first term's maximiser), at most `loading_iters` (the first
 `Q` prior's, else 20) L-BFGS steps on the sum; the result is never worse than the
 current loading, so the bound does not decrease.
+
+    _polish_loading(lds, kq, ka, H, A1, rhs, Sxx_c; kb=nothing) -> H
+
+The same for an LDS, with the priors given (`nothing` for none) and `E[Q⁻¹]`
+its `Q`'s.
 """
 function _polish_loading(
     om::StructuredGaussianObservationModel{T},
@@ -590,6 +595,32 @@ function _polish_loading(
     Sxx_c::AbstractMatrix{T},
 ) where {T<:Real}
     terms = [_loading_terms(sm) for sm in sms]
+    return _polish_loading_terms(om, terms, H_closed, A1, rhs, Sxx_c)
+end
+
+function _polish_loading(
+    lds::_StructuredLDS{T},
+    kq::Union{Nothing,KernelIWPrior{T}},
+    ka::Union{Nothing,KernelMNPrior{T}},
+    H_closed::AbstractMatrix{T},
+    A1::AbstractMatrix{T},
+    rhs::AbstractMatrix{T},
+    Sxx_c::AbstractMatrix{T};
+    kb::Union{Nothing,KernelInputPrior{T}}=nothing,
+) where {T<:Real}
+    terms = [_loading_terms(kq, ka, kb, lds.state_model.Q)]
+    return _polish_loading_terms(lds.obs_model, terms, H_closed, A1, rhs, Sxx_c)
+end
+
+# The polish of `_polish_loading` over the priors' terms (`_loading_terms`).
+function _polish_loading_terms(
+    om::StructuredGaussianObservationModel{T},
+    terms,
+    H_closed::AbstractMatrix{T},
+    A1::AbstractMatrix{T},
+    rhs::AbstractMatrix{T},
+    Sxx_c::AbstractMatrix{T},
+) where {T<:Real}
     kq1 = findfirst(t -> t.kq !== nothing, terms)
     iters = kq1 === nothing ? 20 : terms[kq1].kq.loading_iters
     shape = size(H_closed)
@@ -650,14 +681,19 @@ end
 # One state model's projected priors and the factors their terms in the polish
 # hold fixed: the kernels' covariances (at the current weights) and `E[Q⁻¹]`.
 function _loading_terms(sm)
-    kq, ka, kb = _projected_q_prior(sm), _projected_a_prior(sm), _projected_b_prior(sm)
+    return _loading_terms(
+        _projected_q_prior(sm), _projected_a_prior(sm), _projected_b_prior(sm), sm.Q
+    )
+end
+
+function _loading_terms(kq, ka, kb, Q)
     Fs = if kb === nothing
         nothing
     else
         [cholesky(Symmetric(kernel_covariance(p))) for p in kb.priors]
     end
     Fz = kq === nothing ? nothing : cholesky(Symmetric(kernel_covariance(kq.prior)))
-    P = kq === nothing ? nothing : _symmetric_inverse(sm.Q)
+    P = kq === nothing ? nothing : _symmetric_inverse(Q)
     FU = ka === nothing ? nothing : cholesky(Symmetric(kernel_covariance(ka.rows)))
     FV = ka === nothing ? nothing : cholesky(Symmetric(kernel_covariance(ka.cols)))
     return (; kq, ka, kb, Fz, P, FU, FV, Fs)

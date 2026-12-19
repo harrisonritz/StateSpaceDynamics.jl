@@ -123,7 +123,12 @@ independent. For `A`, regimes that share both `rows` and `cols` share the prior'
 mean (`m` and the `MNMeanBasis`, which must then be one object; `KernelMNPrior`'s
 constructor copies the basis, so build such regimes with this function).
 Pooled priors must agree on their options (`dof`, `projection`,
-`latent_scale`, `mean`, `weight_iters`, `tree_every`, `start_rounds`, `sweeps`).
+`latent_scale`, `mean`, `weight_iters`, `tree_every`, `start_rounds`, `sweeps`)
+and on whether their parameter is fitted (`fit_bool`), and every regime's
+`KernelIWPrior` on `Q` on `loading_iters` (the shared loading has one polish).
+If any prior of a set of regimes linked by shared hyperparameters is not yet
+fitted, the start alternates over the whole set (pre-fitted weights are kept
+only when every prior of the set is fitted).
 """
 function regime_priors(prior::KernelIWPrior{T,P}, K::Int; shared::Bool=true) where {T,P}
     K >= 1 || throw(ArgumentError("K must be at least 1"))
