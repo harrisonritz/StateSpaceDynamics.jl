@@ -358,10 +358,18 @@ function marginal_score(
     names = _score_blocks(sm, blocks)
     sums = IdDict{Any,Any}()
     ntrials = length(cache.data.tsteps)
+    if !per_trial
+        # One running sum: a trial's moments are `(k + 1 + m)²` each, too many
+        # to hold for hundreds of trials at a large `k`.
+        total = _trial_moments(cache, 1, sums)
+        for n in 2:ntrials
+            total = _add_moments(total, _trial_moments(cache, n, sums))
+        end
+        return _score_from_moments(sm, total, names)
+    end
     moments = [_trial_moments(cache, n, sums) for n in 1:ntrials]
     total = reduce(_add_moments, moments)
     score = _score_from_moments(sm, total, names)
-    per_trial || return score
     trials = [_score_from_moments(sm, mom, names) for mom in moments]
     return (; total=score, trials)
 end

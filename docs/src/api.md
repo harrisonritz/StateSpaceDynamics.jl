@@ -311,15 +311,6 @@ info_update!
 CovUpdateCache
 ```
 
-## Internals
-
-Documented internal methods, listed here for completeness. These are not part
-of the public API and may change between releases.
-
-```@docs
-fit!(dl::StateSpaceDynamics.SLDSDiscreteLayer{T}, fb_storage::StateSpaceDynamics.HMMs.ForwardBackwardStorage, obs_seq::AbstractVector) where {T<:Real}
-```
-
 ## Group priors across fits
 
 Tools for pooling parameters across separately fitted recordings
@@ -333,4 +324,26 @@ StateSpaceDynamics.MarginalCache
 marginal_nll
 marginal_score
 transform_latents!
+```
+
+### Weight summaries
+
+```@docs
+weight_summary
+StateSpaceDynamics.WeightSummary
+weight_loglik
+weight_profile
+offset_summary
+set_given_prior!
+clear_given_prior!
+```
+
+
+## Internals
+
+Documented internal methods, listed here for completeness. These are not part
+of the public API and may change between releases.
+
+```@docs
+fit!(dl::StateSpaceDynamics.SLDSDiscreteLayer{T}, fb_storage::StateSpaceDynamics.HMMs.ForwardBackwardStorage, obs_seq::AbstractVector) where {T<:Real}
 ```

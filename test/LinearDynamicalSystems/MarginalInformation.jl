@@ -16,8 +16,11 @@ function mi_reference_nll(p, ys, us, vs, u0)
     C, d, D, R = p.C, p.d, p.D, p.R
     Qs, Ps, Rs = (Q + Q') / 2, (P0 + P0') / 2, (R + R') / 2
     m = size(C, 1)
-    nll = zero(promote_type(eltype(A), eltype(b), eltype(B), eltype(Q), eltype(P0),
-                            eltype(x0), eltype(B0)))
+    nll = zero(
+        promote_type(
+            eltype(A), eltype(b), eltype(B), eltype(Q), eltype(P0), eltype(x0), eltype(B0)
+        ),
+    )
     for n in eachindex(ys)
         Y = ys[n]
         a = size(B0, 2) == 0 ? x0 : B0 * u0[:, n]
@@ -66,8 +69,17 @@ end
 function mi_params(lds)
     sm, om = lds.state_model, lds.obs_model
     return (;
-        A=sm.A, b=sm.b, B=sm.B, Q=sm.Q, x0=sm.x0, B0=sm.B0, P0=sm.P0,
-        C=om.C, d=om.d, D=om.D, R=om.R,
+        A=sm.A,
+        b=sm.b,
+        B=sm.B,
+        Q=sm.Q,
+        x0=sm.x0,
+        B0=sm.B0,
+        P0=sm.P0,
+        C=om.C,
+        d=om.d,
+        D=om.D,
+        R=om.R,
     )
 end
 
@@ -87,8 +99,9 @@ function mi_fd_gradient(params, block, ys, us, vs, u0)
         moved = merge(params, NamedTuple{(block,)}((reshape(v, size(value)),)))
         return -mi_reference_nll(moved, ys, us, vs, u0m)
     end
-    return reshape(ForwardDiff.gradient(f, vec(Matrix(reshape(value, size(value, 1), :)))),
-                   size(value))
+    return reshape(
+        ForwardDiff.gradient(f, vec(Matrix(reshape(value, size(value, 1), :)))), size(value)
+    )
 end
 
 @testset "marginal likelihood and score against a dense reference" begin
@@ -107,8 +120,8 @@ end
     @test marginal_nll(cache) ≈ -loglikelihood(lds, ys; ux=us, uy=vs) rtol = 1e-12
     # the bound at the exact posterior is the log-likelihood
     entropy = sum(fs.entropy for fs in cache.tfs.FilterSmooths)
-    @test SSD.elbo!(cache.lds, cache.suf, cache.sws_pool[1], entropy) ≈
-        -marginal_nll(cache) rtol = 1e-10
+    @test SSD.elbo!(cache.lds, cache.suf, cache.sws_pool[1], entropy) ≈ -marginal_nll(cache) rtol =
+        1e-10
 
     score = marginal_score(cache)
     @test keys(score) == (:A, :b, :B, :Q, :x0, :P0)
@@ -166,10 +179,12 @@ end
 # KernelDynamicsPrior.jl.
 function mi_kernel_a_prior(rng, A)
     k = size(A, 1)
-    kernels() = KernelPrior([
-        Kernel(Matrix(1.0I, k, k); name="noise"),
-        Kernel([exp(-(i - j)^2 / 4) for i in 1:k, j in 1:k]; name="smooth"),
-    ])
+    function kernels()
+        return KernelPrior([
+            Kernel(Matrix(1.0I, k, k); name="noise"),
+            Kernel([exp(-(i - j)^2 / 4) for i in 1:k, j in 1:k]; name="smooth"),
+        ])
+    end
     kp = KernelMNPrior(kernels(), kernels())
     SSD._initialize_prior!(kp.rows, mi_spd(rng, k))
     SSD._initialize_prior!(kp.cols, mi_spd(rng, k))
@@ -188,7 +203,9 @@ function mi_fixed_basis(rng, lds)
     C = Matrix(qr(randn(rng, p, k)).Q)[:, 1:k]
     return LinearDynamicalSystem(
         lds.state_model,
-        GaussianObservationModel(; C, R=copy(om.R), d=copy(om.d), D=copy(om.D), C_fixed=true),
+        GaussianObservationModel(;
+            C, R=copy(om.R), d=copy(om.d), D=copy(om.D), C_fixed=true
+        ),
     )
 end
 
@@ -204,8 +221,13 @@ end
     sm = lds.state_model
     with_prior = LinearDynamicalSystem(
         GaussianStateModel(;
-            A=copy(sm.A), Q=copy(sm.Q), b=copy(sm.b), x0=copy(sm.x0), P0=copy(sm.P0),
-            B=copy(sm.B), A_prior=mi_kernel_a_prior(rng, sm.A),
+            A=copy(sm.A),
+            Q=copy(sm.Q),
+            b=copy(sm.b),
+            x0=copy(sm.x0),
+            P0=copy(sm.P0),
+            B=copy(sm.B),
+            A_prior=mi_kernel_a_prior(rng, sm.A),
             Q_prior=IWPrior(; Ψ=Matrix(1.0I, 3, 3), ν=6.0),
         ),
         lds.obs_model,
@@ -286,8 +308,13 @@ end
     sm = lds.state_model
     with_a = LinearDynamicalSystem(
         GaussianStateModel(;
-            A=copy(sm.A), Q=copy(sm.Q), b=copy(sm.b), x0=copy(sm.x0), P0=copy(sm.P0),
-            B=copy(sm.B), A_prior=mi_kernel_a_prior(rng, sm.A),
+            A=copy(sm.A),
+            Q=copy(sm.Q),
+            b=copy(sm.b),
+            x0=copy(sm.x0),
+            P0=copy(sm.P0),
+            B=copy(sm.B),
+            A_prior=mi_kernel_a_prior(rng, sm.A),
         ),
         mi_fixed_basis(rng, lds).obs_model,
     )
