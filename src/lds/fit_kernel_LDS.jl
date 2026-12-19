@@ -35,10 +35,7 @@ function _apply_latent_gauge!(lds::_StructuredLDS{R}, T::AbstractMatrix{R}) wher
     k = lds.latent_dim
     Ti = inv(T)
     # The state priors and their constant, through the affine-gauge machinery.
-    shell_om = GaussianObservationModel(; C=copy(om.C), R=om.R, d=om.d, D=om.D)
-    shell = LinearDynamicalSystem{R,typeof(sm),typeof(shell_om)}(
-        sm, shell_om, k, lds.obs_dim, lds.ux_dim, lds.uy_dim, lds.fit_bool[1:6]
-    )
+    shell = _gauge_shell(lds, sm)
     plan = _gauge_prior_plan([shell], T, zeros(R, k))
     shift = _gauge_prior_shift([shell], nothing, logabsdet(T)[1])
     gauge = if sm.gauge === nothing
@@ -47,6 +44,35 @@ function _apply_latent_gauge!(lds::_StructuredLDS{R}, T::AbstractMatrix{R}) wher
         sm.gauge
     end
 
+    _gauge_state_arrays!(sm, T, Ti)
+    for (member, field, value) in plan
+        member === sm && setproperty!(sm, field, value)
+    end
+    sm.gauge = gauge
+    gauge.logprior_offset += shift
+    gauge.map = T * gauge.map
+    gauge.offset = T * gauge.offset
+
+    _gauge_emission!(om, Ti)
+    _gauge_projected_priors!(sm, om, T, Ti)
+    return nothing
+end
+
+# A Gaussian LDS holding `sm` and a plain copy of the emission's arrays, for the
+# affine-gauge machinery's prior plan and constant (which read only its state
+# model and its shapes).
+function _gauge_shell(lds::_StructuredLDS{R}, sm) where {R<:Real}
+    om = lds.obs_model
+    shell_om = GaussianObservationModel(; C=copy(om.C), R=om.R, d=om.d, D=om.D)
+    return LinearDynamicalSystem{R,typeof(sm),typeof(shell_om)}(
+        sm, shell_om, lds.latent_dim, lds.obs_dim, lds.ux_dim, lds.uy_dim, lds.fit_bool[1:6]
+    )
+end
+
+# The dynamics and initial state for the latents `T x`, by similarity.
+function _gauge_state_arrays!(
+    sm::GaussianStateModel{R}, T::AbstractMatrix{R}, Ti::AbstractMatrix{R}
+) where {R<:Real}
     A, b, B = (T * sm.A) * Ti, T * sm.b, T * sm.B
     Q, P0 = Matrix(Symmetric(T * sm.Q * T')), Matrix(Symmetric(T * sm.P0 * T'))
     x0, B0 = T * sm.x0, T * sm.B0
@@ -57,32 +83,30 @@ function _apply_latent_gauge!(lds::_StructuredLDS{R}, T::AbstractMatrix{R}) wher
     copyto!(sm.P0, P0)
     copyto!(sm.x0, x0)
     copyto!(sm.B0, B0)
-    for (member, field, value) in plan
-        member === sm && setproperty!(sm, field, value)
-    end
-    sm.gauge = gauge
-    gauge.logprior_offset += shift
-    gauge.map = T * gauge.map
-    gauge.offset = T * gauge.offset
+    return sm
+end
 
+# The emission for the latents `T x`: the loading as `H T⁻¹`, with `q(H)` and the
+# precision excess carried along. Its prior is not pushed forward.
+function _gauge_emission!(
+    om::StructuredGaussianObservationModel{R}, Ti::AbstractMatrix{R}
+) where {R<:Real}
     copyto!(om.C, om.C * Ti)
     q = om.posterior
     if q !== nothing
         om.posterior = LoadingPosterior{R}(q.mean * Ti, q.left, Ti' * q.right, q.var)
     end
     om.excess .= Symmetric(Ti' * om.excess * Ti)
-    _gauge_projected_priors!(lds, T, Ti)
-    return nothing
+    return om
 end
 
 #= Kernel priors on Q, A and B seen through the loading move with the latents:
 their loading is the new `H T⁻¹` (`P → T P`), and `q(A)`, `q(B)` are carried to
 `T A T⁻¹`, `T B`. Their part of the bound does not change (the prior and the
-posterior move together). =#
+posterior move together). Called with the emission already moved. =#
 function _gauge_projected_priors!(
-    lds::_StructuredLDS{R}, T::AbstractMatrix{R}, Ti::AbstractMatrix{R}
+    sm, om, T::AbstractMatrix{R}, Ti::AbstractMatrix{R}
 ) where {R<:Real}
-    sm, om = lds.state_model, lds.obs_model
     _latent_coordinates(om) && return nothing
     H = Matrix{R}(_loading_coefficients(om))
     kq = sm.Q_prior
