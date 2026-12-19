@@ -222,6 +222,9 @@ carry the power.
 The fitted state is on the prior: `weights`, `weights_cov` (the Laplace
 covariance) and the trees. See [`fit_kernel_weights!`](@ref),
 [`kernel_weights`](@ref), [`kernel_covariance`](@ref).
+
+[`set_given_prior!`](@ref) replaces the tree prior of a type's weights by a
+fixed Gaussian, for example a group's prior for one subject's fit.
 """
 mutable struct KernelPrior{T<:Real,S<:Union{Nothing,AbstractKernelStructure{T}}}
     const dim::Int
@@ -236,6 +239,9 @@ mutable struct KernelPrior{T<:Real,S<:Union{Nothing,AbstractKernelStructure{T}}}
     weights::Vector{T}
     weights_cov::Matrix{T}
     initialized::Bool
+    # given Gaussian priors on the weights of some types, in place of their
+    # trees' (`set_given_prior!`): type => (centre, precision)
+    const given::Dict{Symbol,Tuple{Vector{T},Matrix{T}}}
 end
 
 _by_type(value, ::Symbol, default) = value === nothing ? default : value
@@ -365,6 +371,7 @@ function KernelPrior(
         w,
         fill(T(NaN), nw, nw),
         initialized,
+        Dict{Symbol,Tuple{Vector{T},Matrix{T}}}(),
     )
 end
 
@@ -569,7 +576,11 @@ function _Projection(
         ),
     )
     Hm = Matrix{T}(H)
-    pinv = kind === :noise_weighted ? zeros(T, 0, 0) : Matrix(_projection_gram(Hm, ridge) \ Hm')
+    pinv = if kind === :noise_weighted
+        zeros(T, 0, 0)
+    else
+        Matrix(_projection_gram(Hm, ridge) \ Hm')
+    end
     return _Projection{T}(kind, Hm, pinv, ridge)
 end
 
@@ -844,10 +855,109 @@ function _gram(X::AbstractMatrix{T}) where {T<:Real}
     return Matrix(Symmetric(G, :U))
 end
 
-# The prior's Gaussian on the weights, from its trees.
+# The prior's Gaussian on the weights, from its trees and any given priors.
 function _weight_prior(prior::KernelPrior{T}) where {T<:Real}
     nw = length(prior.labels)
-    return _weight_prior!(zeros(T, nw), zeros(T, nw, nw), prior.trees)
+    μ, Λ = _weight_prior!(zeros(T, nw), zeros(T, nw, nw), prior.trees)
+    return _apply_given!(μ, Λ, prior)
+end
+
+# ----------------------------------------------------------------------------
+# Given priors on the weights of a type
+# ----------------------------------------------------------------------------
+
+# The positions of a type's weights, in label order.
+_type_rows(prior::KernelPrior, type::Symbol) = findall(l -> l.type === type, prior.labels)
+
+#= Replace the trees' prior of each given type by its given Gaussian. A given
+type has a tree of its own (`set_given_prior!`), so its rows of `Λ` have no
+entries outside the type to clear. =#
+function _apply_given!(μ::Vector{T}, Λ::Matrix{T}, prior::KernelPrior{T}) where {T<:Real}
+    for (type, (centre, precision)) in prior.given
+        rows = _type_rows(prior, type)
+        Λ[rows, :] .= zero(T)
+        Λ[:, rows] .= zero(T)
+        Λ[rows, rows] .= precision
+        μ[rows] .= centre
+    end
+    return μ, Λ
+end
+
+# Whether a tree's weights all have given priors: the fit then leaves it alone.
+function _tree_is_given(prior::KernelPrior, tree::WeightTree)
+    return !isempty(prior.given) && all(type -> haskey(prior.given, type), tree.types)
+end
+
+"""
+    set_given_prior!(prior, type, centre, precision) -> prior
+
+Give the weights of `type` (every weight of a [`KernelPrior`](@ref) with that
+label type, in the prior's label order) the fixed Gaussian prior
+`N(centre, precision⁻¹)` on their unconstrained scale, in place of the prior
+their tree puts on them. This is how a group's estimate reaches one subject's
+fit: a later [`fit_kernel_weights!`](@ref), and the EM fits of the models that
+wrap the prior, find the weights' MAP under the given Gaussian, and leave that
+type's tree as it is. The bound and [`kernel_evidence`](@ref) use the given
+Gaussian too.
+
+`precision` must be symmetric positive definite. A type that shares its tree
+with other types (a `correlated` set) cannot be given a prior alone, since its
+tree couples it to them. Giving a type again replaces its prior;
+[`clear_given_prior!`](@ref) restores the tree's.
+"""
+function set_given_prior!(
+    prior::KernelPrior{T},
+    type::Symbol,
+    centre::AbstractVector{<:Real},
+    precision::AbstractMatrix{<:Real},
+) where {T<:Real}
+    rows = _type_rows(prior, type)
+    isempty(rows) && throw(ArgumentError("the prior has no weight of the type :$type"))
+    n = length(rows)
+    length(centre) == n || throw(
+        DimensionMismatch("the type :$type has $n weights; centre has $(length(centre))"),
+    )
+    size(precision) == (n, n) || throw(
+        DimensionMismatch(
+            "the type :$type has $n weights; precision is $(join(size(precision), " × "))",
+        ),
+    )
+    all(isfinite, centre) && all(isfinite, precision) ||
+        throw(ArgumentError("the given prior must be finite"))
+    P = Matrix{T}(precision)
+    P ≈ P' || throw(ArgumentError("the given precision must be symmetric"))
+    P = Matrix(Symmetric((P .+ P') ./ 2))
+    isposdef(Symmetric(P)) ||
+        throw(ArgumentError("the given precision must be positive definite"))
+    for tree in prior.trees
+        type in tree.types || continue
+        length(tree.types) == 1 || throw(
+            ArgumentError(
+                "the type :$type is in a correlated set with " *
+                join(string.(":", filter(!=(type), tree.types)), ", ") *
+                "; its weights cannot take a given prior alone",
+            ),
+        )
+    end
+    prior.given[type] = (Vector{T}(centre), P)
+    return prior
+end
+
+"""
+    clear_given_prior!(prior[, type]) -> prior
+
+Remove the given prior of `type` (of every type, without `type`), so that its
+weights take their tree's prior again. The tree resumes from the state it had
+when the prior was given.
+"""
+function clear_given_prior!(prior::KernelPrior)
+    empty!(prior.given)
+    return prior
+end
+
+function clear_given_prior!(prior::KernelPrior, type::Symbol)
+    delete!(prior.given, type)
+    return prior
 end
 
 # ----------------------------------------------------------------------------
@@ -980,6 +1090,7 @@ function _fit_kernel_weights!(
     for round in 1:max(rounds, 1)
         done = round
         _weight_prior!(μ, Λ, prior.trees)
+        _apply_given!(μ, Λ, prior)
         value, found = _kernel_map!(prior, target, μ, Λ; max_iter, g_tol, f_reltol)
         (laplace || update_trees) && _kernel_laplace!(prior, target, Λ)
         if !update_trees
@@ -988,6 +1099,7 @@ function _fit_kernel_weights!(
         end
         before = reduce(vcat, (_tree_state(tree) for tree in prior.trees))
         for tree in prior.trees
+            _tree_is_given(prior, tree) && continue
             _update_tree!(tree, prior.weights, prior.weights_cov)
         end
         after = reduce(vcat, (_tree_state(tree) for tree in prior.trees))
@@ -1074,13 +1186,15 @@ end
     _kernel_logprior(prior) -> T
 
 `log p(w | trees) + log p(trees)` at the current weights, up to constants that
-do not change during a fit.
+do not change during a fit. A type with a given prior (`set_given_prior!`)
+enters through that Gaussian, and its tree, which the fit holds, is left out.
 """
 function _kernel_logprior(prior::KernelPrior{T}) where {T<:Real}
     μ, Λ = _weight_prior(prior)
     resid = prior.weights .- μ
     total = -dot(resid, Λ * resid) / 2 + logdet(cholesky(Symmetric(Λ))) / 2
     for tree in prior.trees
+        _tree_is_given(prior, tree) && continue
         total += _tree_logdensity(tree)
     end
     return total
