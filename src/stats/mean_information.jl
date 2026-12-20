@@ -886,7 +886,7 @@ function Base.show(io::IO, ms::MeanSummary)
 end
 
 """
-    mean_summary(cache, F, U, V; centre, nuisance=nothing, noise_strength=0.01,
+    mean_summary(cache, F, U, V; centre, nuisance=nothing, noise_strength=0.1,
                  noise_centre=nothing, polish=50, em=10, gtol=1e-6, rtol=1e-6,
                  maxiter=200, names=nothing) -> MeanSummary
     mean_summary(lds, y; ux0=nothing, ux=nothing, uy=nothing, centre=nothing,
@@ -945,9 +945,11 @@ give all of a direction's variance to the states), so `R` has a prior of
 `noise_strength` pseudo-observations per observation whose residual scatter
 is `noise_centre`, `ν/2 (log|R| + tr(R⁻¹R₀))`, least at `R₀`. The centre is by
 default the cache's `R`; give a noise covariance measured apart from the fit
-(an empty-room recording; the identity for data whitened by it) with a
-strength that reflects how well it is known, which makes the summary
-independent of the fit's `R̂` altogether. `noise_strength = 0` is the flat
+(an empty-room recording; the identity for data whitened by it), which makes
+the summary independent of the fit's `R̂` altogether. The default strength,
+0.1, kept the pool stable and the subjects' estimates accurate in simulation
+with the centre at the true `R` (docs/dev/group-priors/rounds_noise.jl), and
+leaves `R` room for noise the measured covariance does not hold. `noise_strength = 0` is the flat
 prior. `R` keeps its structure (`R_diagonal`, `R_blocks`).
 
 Check `diagnostics.converged` before using a summary; a warning is given when
@@ -1053,8 +1055,9 @@ function mean_summary(
 end
 
 #= The summary's prior on a profiled `R`: `strength` pseudo-observations per
-observation, their scatter `centre` (default: the cache's `R`). =#
-const _NOISE_STRENGTH = 0.01
+observation, their scatter `centre` (default: the cache's `R`). The strength
+is the user's choice of 2026-12-20 (PLAN.md §3). =#
+const _NOISE_STRENGTH = 0.1
 function _noise_prior(cache::MarginalCache{T}, strength::Real, centre) where {T<:Real}
     strength >= 0 || throw(ArgumentError("noise_strength must be nonnegative"))
     R0 = centre === nothing ? Matrix{T}(cache.lds.obs_model.R) : Matrix{T}(centre)

@@ -7,7 +7,8 @@ along the weakly identified split between `R` and `Q`).
 Each subject is fitted for `n` iterations and summarised three ways:
 
   held       `R` held at the fit's value (as before);
-  profiled   `R` profiled, under the default prior (1 % of the observations,
+  profiled   `R` profiled, under a prior of 1 % of the observations (the
+             default is now 10 %),
              centred at the fit's `R̂`);
   known      `R` profiled, the prior centred at the true `R` (what a measured
              noise covariance would give), at 1 % and at 10 %.
@@ -63,8 +64,8 @@ for n in ITERATIONS
     println("  $n iterations")
     variants = [
         ("held", (; nuisance=(:b, :B, :Q, :x0))),
-        ("profiled", (;)),
-        ("known 1 %", (; noise_centre=TRUE_R)),
+        ("profiled", (; noise_strength=0.01)),
+        ("known 1 %", (; noise_centre=TRUE_R, noise_strength=0.01)),
         ("known 10 %", (; noise_centre=TRUE_R, noise_strength=0.1)),
     ]
     for (label, options) in variants

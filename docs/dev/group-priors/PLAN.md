@@ -810,3 +810,6 @@ existing dynameg fit holds or means, dynameg bumps `CONSTRAINED_VERSION`.
 - 2026-12-20: the user chose to profile `R`. Built with a weak prior on `R`,
   which profiling needs to be well posed (§3). Open: the default strength and
   centre for real data; whether `Q` wants the same when it is profiled.
+- 2026-12-20: the user chose a noise prior of 10 % of the observations
+  (`noise_strength = 0.1`, now the default), centred by the caller at the
+  measured noise covariance.

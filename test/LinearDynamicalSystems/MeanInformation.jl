@@ -346,6 +346,8 @@ end
     near(strength) =
         norm(mean_summary(lds, ys; ux=us, noise_strength=strength).parameters.R - R0)
     @test near(1.0) < near(0.01)
+    @test mean_summary(lds, ys; ux=us).diagnostics.noise_count ≈
+        0.1 * sum(size(y, 2) for y in ys)
     @test_throws DimensionMismatch mean_summary(lds, ys; ux=us, noise_centre=zeros(2, 2))
     @test_throws ArgumentError mean_summary(lds, ys; ux=us, noise_centre=-R0)
     @test_throws ArgumentError mean_summary(lds, ys; ux=us, noise_strength=-1)
