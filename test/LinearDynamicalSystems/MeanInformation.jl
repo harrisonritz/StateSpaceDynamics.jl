@@ -208,7 +208,12 @@ end
     fit!(lds, ys; ux=us, max_iter=3, progress=false)
     kp = lds.state_model.A_prior
     k = lds.latent_dim
-    ms = mean_summary(lds, ys; ux=us, polish=30, gtol=1e-9, rtol=1e-10)
+    # every block profiled, P0 included (the default holds P0)
+    ms = mean_summary(
+        lds, ys; ux=us, nuisance=(:b, :B, :Q, :x0, :P0), polish=30, gtol=1e-9, rtol=1e-10
+    )
+    @test isempty(ms.diagnostics.held)
+    @test mean_summary(lds, ys; ux=us, polish=2).diagnostics.held == [:P0]
     @test ms.names == ["m", "pair12", "from1to3"]
     @test ms.theta == SSD._mean_centre(kp)
     @test last(ms.diagnostics.polish).gradient < 1e-6
@@ -259,11 +264,14 @@ end
 
     # the quadratic stands in for the profiled objective near the centre
     cache = information_cache(lds, ys; ux=us)
-    base = laplace_objective(cache, F, U, V, ms.theta; polish=30, gtol=1e-9)
+    every = (:b, :B, :Q, :x0, :P0)
+    base = laplace_objective(cache, F, U, V, ms.theta; nuisance=every, polish=30, gtol=1e-9)
     @test base ≈ ms.objective rtol = 1e-8
     for scale in (1e-2, 5e-3)
         Δ = scale .* randn(rng, length(ms.theta))
-        moved = laplace_objective(cache, F, U, V, ms.theta .+ Δ; polish=30, gtol=1e-9)
+        moved = laplace_objective(
+            cache, F, U, V, ms.theta .+ Δ; nuisance=every, polish=30, gtol=1e-9
+        )
         predicted = -(dot(ms.score, Δ) - dot(Δ, ms.information * Δ) / 2)
         @test moved - base ≈ predicted rtol = 0.02 atol = 1e-6
     end
