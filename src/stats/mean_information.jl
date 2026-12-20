@@ -82,16 +82,39 @@ end
 # ----------------------------------------------------------------------------
 
 #= `F`, the prior's precision factors `U⁻¹`, `V⁻¹` and the centre `M =
-reshape(F θ̃)`: what the objective adds to the NLL. =#
+reshape(F θ̃)`: what the objective adds to the NLL; and the blocks held at
+their values (`held`: not profiled, the summary conditional on them). =#
 struct _MeanPrior{T<:Real}
     F::Matrix{T}
     Ui::Matrix{T}
     Vi::Matrix{T}
     M::Matrix{T}
+    held::Vector{Symbol}
+end
+
+# The blocks that may be held: `b` and `B` are always profiled (they enter the
+# closed-form update of `A`).
+const _HOLDABLE = (:Q, :x0, :B0, :P0)
+const _NUISANCE = (:b, :B, :Q, :x0, :B0, :P0)
+
+function _held_blocks(nuisance)
+    names = Tuple(Symbol(b) for b in nuisance)
+    for b in names
+        b in _NUISANCE || throw(
+            ArgumentError("unknown nuisance block :$b; they are $(join(_NUISANCE, ", "))"),
+        )
+    end
+    (:b in names && :B in names) ||
+        throw(ArgumentError("b and B are always profiled: nuisance must name :b and :B"))
+    return Symbol[b for b in _HOLDABLE if !(b in names)]
 end
 
 function _MeanPrior(
-    F::AbstractMatrix, U::AbstractMatrix, V::AbstractMatrix, θ::AbstractVector
+    F::AbstractMatrix,
+    U::AbstractMatrix,
+    V::AbstractMatrix,
+    θ::AbstractVector;
+    nuisance=_NUISANCE,
 )
     T = promote_type(eltype(F), eltype(U), eltype(V), eltype(θ))
     k = size(U, 1)
@@ -104,7 +127,14 @@ function _MeanPrior(
     all(isfinite, θ) || throw(ArgumentError("the centre must be finite"))
     Fm = Matrix{T}(F)
     Ui, Vi = _symmetric_inverse(Matrix{T}(U)), _symmetric_inverse(Matrix{T}(V))
-    return _MeanPrior{T}(Fm, Ui, Vi, reshape(Fm * Vector{T}(θ), k, k))
+    M = reshape(Fm * Vector{T}(θ), k, k)
+    return _MeanPrior{T}(Fm, Ui, Vi, M, _held_blocks(nuisance))
+end
+
+# A direction with the held blocks zeroed.
+function _mask(p::_MeanPrior, v::NamedTuple)
+    isempty(p.held) && return v
+    return NamedTuple{keys(v)}(Tuple(b in p.held ? zero(v[b]) : v[b] for b in keys(v)))
 end
 
 _apply_Π(p::_MeanPrior, X::AbstractMatrix) = p.Ui * X * p.Vi
@@ -119,7 +149,7 @@ end
 function _mean_gradient(cache::MarginalCache, p::_MeanPrior)
     score = marginal_score(cache)
     g = map(x -> -x, score)
-    return merge(g, (A=g.A .+ _apply_Π(p, cache.lds.state_model.A .- p.M),))
+    return _mask(p, merge(g, (A=g.A .+ _apply_Π(p, cache.lds.state_model.A .- p.M),)))
 end
 
 #= The Hessian of `f` along each direction: the observed information plus `Π` on
@@ -133,7 +163,9 @@ function _mean_hessian_mul(cache::MarginalCache, p::_MeanPrior, directions::Abst
         iszero(scale) && return map(zero, v)
         return _scale(scale, observed_information_mul(cache, _scale(inv(scale), v)))
     end
-    return [merge(h, (A=h.A .+ _apply_Π(p, v.A),)) for (h, v) in zip(out, directions)]
+    return [
+        _mask(p, merge(h, (A=h.A .+ _apply_Π(p, v.A),))) for (h, v) in zip(out, directions)
+    ]
 end
 
 # ----------------------------------------------------------------------------
@@ -322,7 +354,7 @@ function _steihaug(
 ) where {T<:Real}
     s = map(zero, g)
     r = g
-    y = _precondition(P, r)
+    y = _mask(p, _precondition(P, r))
     d = _scale(-one(T), y)
     ry = _dot(r, y)
     ss, sd, dd = zero(T), zero(T), ry       # ‖s‖²_M, sᵀM d, ‖d‖²_M
@@ -348,7 +380,7 @@ function _steihaug(
         end
         s = _axpy(α, d, s)
         r = _axpy(α, Hd, r)
-        y = _precondition(P, r)
+        y = _mask(p, _precondition(P, r))
         ry_next = _dot(r, y)
         ss = ss_next
         sqrt(max(ry_next, zero(T))) <= stop && break
@@ -393,7 +425,8 @@ function _mean_em_step(cache::MarginalCache{T}, p::_MeanPrior{T}) where {T<:Real
             next, (B0=θ.B0 .+ shift, P0=_sym_part((s.S0 .- shift * s.r1u') ./ s.n))
         )
     end
-    return next
+    # held blocks keep their values
+    return NamedTuple{keys(next)}(Tuple(b in p.held ? θ[b] : next[b] for b in keys(next)))
 end
 
 const _PolishStep{T} = NamedTuple{
@@ -425,7 +458,7 @@ function _mean_polish(
     function measure(c)
         g = _mean_gradient(c, p)
         P = _complete_precision(c, p)
-        return g, P, sqrt(max(_dot(g, _precondition(P, g)), zero(T)))
+        return g, P, sqrt(max(_dot(g, _mask(p, _precondition(P, g))), zero(T)))
     end
     g, P, gnorm = measure(cache)
     function em_step!(Δ)
@@ -512,7 +545,7 @@ function _mean_solve(
     ncol = length(B)
     X = [map(zero, b) for b in B]
     R = copy(B)
-    Y = [_precondition(P, r) for r in R]
+    Y = [_mask(p, _precondition(P, r)) for r in R]
     D = copy(Y)
     ry = [_dot(r, y) for (r, y) in zip(R, Y)]
     start = sqrt.(max.(ry, zero(T)))
@@ -536,7 +569,7 @@ function _mean_solve(
             α = ry[j] / dHd
             X[j] = _axpy(α, D[j], X[j])
             R[j] = _axpy(-α, HD[i], R[j])
-            Y[j] = _precondition(P, R[j])
+            Y[j] = _mask(p, _precondition(P, R[j]))
             ry_next = _dot(R[j], Y[j])
             residual[j] = sqrt(max(ry_next, zero(T))) / start[j]
             if residual[j] <= rtol
@@ -589,7 +622,8 @@ and the other blocks of the state model profiled. Built by
   there, without the constants of the Gaussian prior and without the
   log-determinant of the Laplace approximation.
 - `eigenvalues`: of `Â*`, a description of its dynamics, not pooled.
-- `diagnostics`: `polish` (per trust-region step: `objective`, `gradient`, the
+- `diagnostics`: `held` (the blocks held at their values, not profiled),
+  `polish` (per trust-region step: `objective`, `gradient`, the
   preconditioned gradient norm `√(gᵀM⁻¹g)`, `radius`, `cg` iterations,
   `accepted`; the last entry is the final point), `cg_iterations` and
   `cg_residuals` of the information's solves, `negative` (the eigenvalues of
@@ -623,8 +657,9 @@ function Base.show(io::IO, ms::MeanSummary)
 end
 
 """
-    mean_summary(cache, F, U, V; centre, polish=5, em=10, gtol=1e-6, rtol=1e-6,
-                 maxiter=200, names=nothing) -> MeanSummary
+    mean_summary(cache, F, U, V; centre, nuisance=(:b, :B, :Q, :x0, :B0, :P0),
+                 polish=5, em=10, gtol=1e-6, rtol=1e-6, maxiter=200,
+                 names=nothing) -> MeanSummary
     mean_summary(lds, y; ux0=nothing, ux=nothing, uy=nothing, centre=nothing,
                  kwargs...) -> MeanSummary
 
@@ -653,6 +688,13 @@ priors) profiled out:
 3. `I` projected onto the positive semidefinite cone, `a` without its
    components on the eigenvectors removed, and `natural = I θ̃ + a`.
 
+`nuisance` names the blocks of `ψ` that are profiled; `Q`, `x0`/`B0` and
+`P0` may be left out of it, and are then held at the cache's values (the
+summary is conditional on them; `b` and `B` are always profiled). With fewer
+trials than `P0` has free entries, `P0`'s maximiser under the flat prior is
+singular, which makes the polish and the solves ill-conditioned: hold `P0`
+(and `x0`) then.
+
 The likelihood is the plug-in one of the cache ([`information_cache`](@ref)):
 conditional on the emission (`Ĥ`, `R`, `d`, `D`) and on `U` and `V`. The
 surrogate leaves out the dependence of the Laplace approximation's
@@ -672,6 +714,7 @@ function mean_summary(
     U::AbstractMatrix,
     V::AbstractMatrix;
     centre::AbstractVector,
+    nuisance=_NUISANCE,
     polish::Int=5,
     em::Int=10,
     gtol::Real=1e-6,
@@ -683,7 +726,7 @@ function mean_summary(
     size(U) == (k, k) ||
         throw(DimensionMismatch("U and V must be $k × $k (the latents); got $(size(U))"))
     polish >= 0 || throw(ArgumentError("polish must be nonnegative"))
-    p = _MeanPrior(F, U, V, centre)
+    p = _MeanPrior(F, U, V, centre; nuisance)
     d = size(F, 2)
     names_ = names === nothing ? ["theta$(i)" for i in 1:d] : String.(collect(names))
     length(names_) == d || throw(DimensionMismatch("need $d names; got $(length(names_))"))
@@ -701,6 +744,7 @@ function mean_summary(
     θ = Vector{T}(centre)
     I_psd, a_psd, negative = _psd_project(information, score)
     diagnostics = (;
+        held=[b for b in p.held if haskey(zero_, b)],
         polish=trace,
         cg_iterations=iters,
         cg_residuals=residuals,
@@ -762,7 +806,8 @@ function mean_summary(
 end
 
 """
-    laplace_objective(cache, F, U, V, θ; polish=5, em=10, gtol=1e-6) -> Real
+    laplace_objective(cache, F, U, V, θ; nuisance=(:b, :B, :Q, :x0, :B0, :P0),
+                      polish=5, em=10, gtol=1e-6) -> Real
 
 The objective of [`mean_summary`](@ref) at its mode for the centre `θ`:
 `min_{A, ψ} −log p(y | A, ψ) + ½ (vec A − Fθ)'Π(vec A − Fθ)`, `Π = V⁻¹ ⊗ U⁻¹`,
@@ -777,11 +822,12 @@ function laplace_objective(
     U::AbstractMatrix,
     V::AbstractMatrix,
     θ::AbstractVector;
+    nuisance=_NUISANCE,
     polish::Int=5,
     em::Int=10,
     gtol::Real=1e-6,
 ) where {T<:Real}
-    p = _MeanPrior(F, U, V, θ)
+    p = _MeanPrior(F, U, V, θ; nuisance)
     cache, _ = _mean_polish(cache, p; steps=polish, em, gtol=T(gtol))
     return _mean_objective(cache, p)
 end

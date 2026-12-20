@@ -238,6 +238,25 @@ end
     @test isempty(ms.diagnostics.negative)
     @test ms.eigenvalues ≈ eigvals(ms.Ahat)
 
+    # P0 and x0 held at the cache's values: the Schur complement without them
+    held = mean_summary(
+        lds, ys; ux=us, nuisance=(:b, :B, :Q), polish=30, gtol=1e-9, rtol=1e-10
+    )
+    @test held.diagnostics.held == [:x0, :P0]
+    @test held.parameters.P0 == lds.state_model.P0
+    @test held.parameters.x0 == lds.state_model.x0
+    params_h = merge(mi_params(lds), held.parameters, (; D=zeros(lds.obs_dim, 0)))
+    fh, zh = ms_dense_objective(params_h, M, Ui, Vi, ys, us)
+    free = 1:(length(zh) - k - k * (k + 1) ÷ 2)       # all but x0 and vech P0
+    gh = ForwardDiff.gradient(fh, zh)
+    @test norm(gh[free]) < 1e-5 * (1 + norm(zh))
+    Hh = ForwardDiff.hessian(fh, zh)[free, free]
+    rest_h = (k * k + 1):length(free)
+    Sh = Hh[a, a] - Hh[a, rest_h] * (Hh[rest_h, rest_h] \ Hh[rest_h, a])
+    information_h = F' * ΠF - ΠF' * (Sh \ ΠF)
+    @test held.information ≈ (information_h + information_h') / 2 rtol = 1e-5
+    @test_throws ArgumentError mean_summary(lds, ys; ux=us, nuisance=(:B, :Q))
+
     # the quadratic stands in for the profiled objective near the centre
     cache = information_cache(lds, ys; ux=us)
     base = laplace_objective(cache, F, U, V, ms.theta; polish=30, gtol=1e-9)
