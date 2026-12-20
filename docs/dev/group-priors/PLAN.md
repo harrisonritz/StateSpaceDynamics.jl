@@ -214,7 +214,17 @@ natural   r = I θ̃ + a
   information by a median 1.4–1.7× in the prototype (at `k ≤ r`). Open: the
   user's choice between holding `Q`, a weak proper prior on `Q` (and `x0`)
   centred at the fit, profiling `Q` only where the likelihood has curvature,
-  or `k ≤ r` for pooled studies.
+  or `k ≤ r` for pooled studies. The first two were compared on dense
+  references with `H` integrated (`q_prior_comparison.jl`, five cases at
+  `k = 5, 6`, `r = 4`; `Λ_D` and `P0` held and `Q = I` in the reference).
+  Holding `Q` overstates the information in every case: its largest
+  eigenvalue against the reference is 1.02 to 1.32, and a coefficient's
+  variance is understated by 0 to 23 %. An inverse-Wishart prior on `Q`
+  centred at the fit, worth 1 % of the transitions, gives 1.00 to 1.13 at the
+  top but as little as 0.74 at the bottom (`k = 6`: variances overstated by
+  up to 24 %). At 10 % it is between the two, and at 100 % it is holding `Q`.
+  So the prior trades a bounded bias of known sign for one whose size and
+  sign depend on its strength.
 - **Solve.** One block PCG for all `d` right-hand sides of
   `(H_joint + Π_joint) X = [Π F; 0]`. Preconditioner: the complete-data
   precision with `b` and `B` eliminated exactly. The `A` block,
@@ -683,3 +693,9 @@ existing dynameg fit holds or means, dynameg bumps `CONSTRAINED_VERSION`.
   with `r = 102` this holds `Q`; left to the user (§3). The `Q` and `P0` blocks
   of the information lose accuracy as `eps · cond³`: warned above 1e4, the
   disturbance-smoother form later (§11). V3 measured holding `Ĥ` (§9).
+- 2026-12-20: holding `Q` compared with a weak prior on `Q` at `k > r`
+  (`q_prior_comparison.jl`, §3). Holding `Q` overstates the information by up
+  to 1.32× on the worst direction; the prior's result depends on its
+  strength and can understate it by as much. Recommended to the user: hold
+  `Q` in the first study and let V5's calibration measure what is left. Not
+  yet decided.

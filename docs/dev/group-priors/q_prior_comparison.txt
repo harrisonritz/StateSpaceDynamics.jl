@@ -1,0 +1,38 @@
+# q_prior_comparison.jl, 2026-12-20. Five cases (k r seed rscale), one process each, 300 Newton iterations at most.
+# The k = 6 case was stopped at the time limit before its c = 300 line.
+# Eigenvalues and variance ratios are against the reference; above 1 means the variant claims more information.
+
+k=5 r=4 seed=1 rscale=10: 304 transitions; singular values of C [2.42, 1.97, 1.32, 0.556, 2.0e-16]
+  reference (H integrated): |∇| 2e-07  diag [85.61, 30.38, 16.22]
+  (a) Q held             |∇| 1e-07  eig vs reference [1.01, 1.07, 1.32]  variance ratio [1.04, 1.19, 1.16] 
+  (b) prior c=3 (0.0099 N) |∇| 3e-07  eig vs reference [0.951, 0.986, 1.07]  variance ratio [0.971, 1.03, 0.989]  eig Q 0.7–1.7
+  (b) prior c=30 (0.099 N) |∇| 1e-12  eig vs reference [0.992, 1.01, 1.13]  variance ratio [1.01, 1.08, 1.03]  eig Q 0.92–1.1
+  (b) prior c=300 (0.99 N) |∇| 2e-05  eig vs reference [1.01, 1.02, 1.15]  variance ratio [1.02, 1.1, 1.04]  eig Q 0.98–1
+
+k=5 r=4 seed=1 rscale=1: 304 transitions; singular values of C [1.83, 1.09, 0.553, 0.439, 6.94e-17]
+  reference (H integrated): |∇| 2e-12  diag [50.46, 17.63, 10.98]
+  (a) Q held             |∇| 1e-12  eig vs reference [1.02, 1.05, 1.12]  variance ratio [1.07, 1.1, 1.05] 
+  (b) prior c=3 (0.0099 N) |∇| 9e-09  eig vs reference [0.994, 1.02, 1.12]  variance ratio [1.05, 1.1, 1.03]  eig Q 0.56–1.7
+  (b) prior c=30 (0.099 N) |∇| 4e-05  eig vs reference [1.01, 1.04, 1.12]  variance ratio [1.07, 1.1, 1.04]  eig Q 0.93–1.1
+  (b) prior c=300 (0.99 N) |∇| 4e-12  eig vs reference [1.02, 1.05, 1.12]  variance ratio [1.07, 1.1, 1.05]  eig Q 0.99–1
+
+k=5 r=4 seed=2 rscale=10: 304 transitions; singular values of C [3.22, 2.43, 1.33, 0.19, 1.61e-16]
+  reference (H integrated): |∇| 5e-10  diag [95.93, 59.47, 33.56]
+  (a) Q held             |∇| 5e-10  eig vs reference [1.03, 1.06, 1.27]  variance ratio [1.06, 1.17, 1.06] 
+  (b) prior c=3 (0.0099 N) |∇| 2e-13  eig vs reference [0.927, 0.984, 1.13]  variance ratio [0.96, 1.1, 1.0]  eig Q 0.68–1.8
+  (b) prior c=30 (0.099 N) |∇| 1e-10  eig vs reference [1.02, 1.05, 1.24]  variance ratio [1.04, 1.15, 1.05]  eig Q 0.93–1.1
+  (b) prior c=300 (0.99 N) |∇| 5e-11  eig vs reference [1.03, 1.06, 1.26]  variance ratio [1.05, 1.17, 1.06]  eig Q 0.99–1
+
+k=5 r=4 seed=3 rscale=10: 304 transitions; singular values of C [3.2, 2.95, 2.45, 1.73, 2.2e-16]
+  reference (H integrated): |∇| 1e-06  diag [127.5, 60.16, 25.53]
+  (a) Q held             |∇| 1e-06  eig vs reference [1.0, 1.01, 1.02]  variance ratio [1.02, 1.0, 1.01] 
+  (b) prior c=3 (0.0099 N) |∇| 2e-12  eig vs reference [0.938, 0.985, 0.996]  variance ratio [0.939, 0.992, 0.989]  eig Q 0.64–1.2
+  (b) prior c=30 (0.099 N) |∇| 1e-06  eig vs reference [0.962, 0.99, 1.0]  variance ratio [0.963, 0.994, 0.997]  eig Q 0.78–1.1
+  (b) prior c=300 (0.99 N) |∇| 3e-08  eig vs reference [0.962, 0.993, 1.0]  variance ratio [0.963, 0.995, 1.0]  eig Q 0.92–1
+
+k=6 r=4 seed=1 rscale=10: 304 transitions; singular values of C [4.49, 2.27, 1.56, 0.981, 4.35e-16, 1.83e-16]
+  reference (H integrated): |∇| 1e-06  diag [242.1, 84.59, 27.88]
+  (a) Q held             |∇| 1e-06  eig vs reference [1.09, 1.13, 1.27]  variance ratio [1.12, 1.15, 1.23] 
+  (b) prior c=3 (0.0099 N) |∇| 4e-08  eig vs reference [0.739, 0.895, 1.0]  variance ratio [0.86, 0.809, 0.894]  eig Q 0.68–1.4
+  (b) prior c=30 (0.099 N) |∇| 5e-10  eig vs reference [0.758, 0.94, 1.08]  variance ratio [0.898, 0.821, 0.968]  eig Q 0.82–1
+
