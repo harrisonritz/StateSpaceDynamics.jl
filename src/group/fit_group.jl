@@ -71,6 +71,18 @@ function _group_inputs(::Type{T}, summaries, allow_unconverged::Bool) where {T<:
             sym = Symmetric(V * Diagonal(E.values[.!bad]) * V')
             r[:, s] .= V * (V' * r[:, s])
         end
+        # A direction the information does not see must not carry a natural
+        # parameter: the likelihood would have no maximum along it.
+        E = eigen(sym)
+        null = E.vectors[:, E.values .<= 1e-12 * max(maximum(E.values), zero(T))]
+        if norm(null' * r[:, s]) > 1e-8 * max(norm(r[:, s]), one(T))
+            throw(
+                ArgumentError(
+                    "summary $s: its natural parameter has a part where its " *
+                    "information is zero",
+                ),
+            )
+        end
         I_s[:, :, s] .= sym
     end
     return names, r, I_s, projected
@@ -80,6 +92,13 @@ function _group_components(::Type{T}, components, kernels, names) where {T<:Real
     d = length(names)
     if components === nothing
         components = ["all" => collect(1:d)]
+    end
+    if kernels !== nothing
+        known = [String(first(c)) for c in components]
+        for name in keys(kernels)
+            String(name) in known ||
+                throw(ArgumentError("kernels names $name, which is not a component"))
+        end
     end
     out = GroupComponent{T}[]
     seen = falses(d)
@@ -285,13 +304,8 @@ function _group_step(prob::_GroupProblem{T}, tau2, lambda, free, floor2) where {
     pass = _group_pass(prob, tau2, lambda)
     value = pass.value + _group_extras(prob, tau2, lambda)
     S = size(prob.r, 2)
-    new_tau2 = copy(tau2)
-    for (g, comp) in enumerate(prob.components)
-        free[g] || continue
-        total = tau2[g] * sum(view(pass.zz, g, :))
-        n = S * length(comp.indices)
-        new_tau2[g] = max(_level_variance(total, n, prob.sd_prior), floor2)
-    end
+    # The scales first, then the variances at the new scales: updated
+    # together from one pass, the two can overshoot and lower the objective.
     new_lambda = copy(lambda)
     if isfinite(prob.df)
         ν, d = prob.df, size(prob.r, 1)
@@ -299,6 +313,13 @@ function _group_step(prob::_GroupProblem{T}, tau2, lambda, free, floor2) where {
             dist = sum(view(pass.zz, :, s)) / lambda[s]
             new_lambda[s] = (ν + d) / (ν + max(dist, zero(T)))
         end
+    end
+    new_tau2 = copy(tau2)
+    for (g, comp) in enumerate(prob.components)
+        free[g] || continue
+        total = tau2[g] * sum(pass.zz[g, s] * new_lambda[s] / lambda[s] for s in 1:S)
+        n = S * length(comp.indices)
+        new_tau2[g] = max(_level_variance(total, n, prob.sd_prior), floor2)
     end
     return new_tau2, new_lambda, value, pass
 end
@@ -310,6 +331,66 @@ end
 # EM with SQUAREM on `(log τ², log λ̄)`. Returns the fitted state and the trace
 # of the objective.
 function _group_solve(
+    prob::_GroupProblem{T}, tau2, lambda, free, floor2; max_iter, tol
+) where {T<:Real}
+    # EM moves a small variance by steps in proportion to the variance itself,
+    # so near zero it neither leaves nor arrives, and its stopping rule cannot
+    # tell. Between runs of EM each free variance is therefore searched along
+    # its own axis, down to the floor.
+    t2, lam = copy(tau2), copy(lambda)
+    trace = T[]
+    converged = false
+    iterations = 0
+    while iterations < max_iter
+        t2, lam, more, converged, used = _group_solve_once(
+            prob, t2, lam, free, floor2; max_iter=min(50, max_iter - iterations), tol
+        )
+        iterations += used
+        append!(trace, more)
+        moved = false
+        for g in eachindex(t2)
+            free[g] || continue
+            moved |= _search_variance!(prob, t2, lam, g, floor2, tol)
+        end
+        moved && push!(trace, _group_value(prob, t2, lam))
+        # Also converged: a run of EM that gained nothing, after which no
+        # search moved (a small variance still creeping, at no gain).
+        flat = abs(last(more) - first(more)) <= tol * (1 + abs(last(more)))
+        converged = !moved && (converged || (used > 1 && flat))
+        converged && break
+    end
+    return t2, lam, trace, converged, iterations
+end
+
+# The best value of one variance along its axis, the rest held: whether it
+# moved.
+function _search_variance!(
+    prob::_GroupProblem{T}, tau2, lambda, g, floor2, tol
+) where {T<:Real}
+    value(logt) = begin
+        t2 = copy(tau2)
+        t2[g] = exp(logt)
+        -_group_value(prob, t2, lambda)
+    end
+    lo = log(floor2)
+    hi = max(log(tau2[g]), lo + log(T(1e10))) + log(T(1e4))
+    now = value(log(tau2[g]))
+    best, at = now, log(tau2[g])
+    # Brent's search finds one local optimum: from the whole range, and from
+    # below and above the current value.
+    for (a, b) in ((lo, hi), (lo, log(tau2[g])), (log(tau2[g]), hi))
+        b > a || continue
+        res = optimize(value, a, b, Optim.Brent(); abs_tol=1e-10)
+        Optim.minimum(res) < best &&
+            ((best, at) = (Optim.minimum(res), Optim.minimizer(res)))
+    end
+    value(lo) <= best && at < lo + 1 && ((best, at) = (value(lo), lo))
+    best < now - tol * (1 + abs(now)) || return false
+    tau2[g] = exp(at)
+    return true
+end
+
+function _group_solve_once(
     prob::_GroupProblem{T}, tau2, lambda, free, floor2; max_iter, tol
 ) where {T<:Real}
     G = length(tau2)
@@ -329,23 +410,6 @@ function _group_solve(
         iterations += 1
         v1, f0 = step(v0)
         push!(trace, f0)
-        # EM approaches a variance of zero only sublinearly. Every tenth
-        # iteration, a falling variance is moved to its floor when the
-        # objective is no lower there; a plain step lifts it again otherwise.
-        if iterations % 10 == 0
-            jumped = false
-            for g in 1:G
-                (free[g] && v1[g] < v0[g] && v0[g] > log(floor2)) || continue
-                vc = copy(v0)
-                vc[g] = log(floor2)
-                t2, lam = unpack(vc)
-                if _group_value(prob, t2, lam) >= f0
-                    v0 = vc
-                    jumped = true
-                end
-            end
-            jumped && continue
-        end
         if !moving
             converged = true
             break
@@ -365,15 +429,18 @@ function _group_solve(
         if nw > 0
             alpha = min(-norm(r1) / nw, -one(T))
             vp = v0 - 2 * alpha * r1 + alpha^2 * w
-            vp[1:G] .= max.(vp[1:G], log(floor2))
-            vq, fp = try
-                step(vp)
-            catch
-                (v2, T(-Inf))
+            # An extrapolation below the floor is not taken: a variance
+            # reaches the floor only through the search along its axis.
+            if all(vp[1:G] .>= log(floor2))
+                vq, fp = try
+                    step(vp)
+                catch err
+                    err isa Union{PosDefException,ArgumentError,DomainError} || rethrow()
+                    (v2, T(-Inf))
+                end
+                # Kept only if it is no worse than one plain step.
+                isfinite(fp) && fp >= f1 && (next = vq)
             end
-            # The extrapolated point is kept only if it is no worse than one
-            # plain step, so the trace of plain steps stays monotone.
-            isfinite(fp) && fp >= f1 && (next = vq)
         end
         v0 = next
     end
@@ -466,9 +533,9 @@ eigenvalues of an information are set to zero.
   - `reml`: integrate `γ` out when fitting the variances (restricted
     likelihood); `false` maximises over it, which biases the variances low.
   - `info_scale`: the calibration `κ` of [`calibrate_summaries`](@ref): a
-    number, one per component or one per coefficient. Both natural
-    parameters are scaled, `I_s → D I_s D`, `r_s → D r_s`, `D = diag(κ^(−½))`,
-    which leaves each subject's own estimate where it was.
+    number, one per component or one per coefficient. The information is
+    scaled, `I_s → D I_s D` with `D = diag(κ^(−½))`, and `r_s` with it so that
+    each subject's own estimate `I_s⁺ r_s` stays where it was.
   - `tau`, `fit_tau`: starting standard deviations, held with
     `fit_tau=false` (0 is allowed then, for `df = Inf`).
   - `intervals`, `level`: profile-likelihood bounds of each `τ_g`.
@@ -507,9 +574,13 @@ function fit_group(
     blocks, gamma_names = _group_design(T, X, names, S, covariates)
     kappa = _info_scale(T, info_scale, comps, d)
     scale = inv.(sqrt.(kappa))
-    for s in 1:S
-        r[:, s] .*= scale
-        info[:, :, s] .= scale .* view(info, :, :, s) .* scale'
+    if any(!=(1), kappa)
+        for s in 1:S
+            # `I → D I D` with the subject's own estimate `I⁺ r` kept.
+            own = pinv(Symmetric(info[:, :, s]); rtol=1e-12) * r[:, s]
+            info[:, :, s] .= scale .* view(info, :, :, s) .* scale'
+            r[:, s] .= view(info, :, :, s) * own
+        end
     end
     prior = sd_prior === nothing ? nothing : (T(sd_prior[1]), T(sd_prior[2]))
     chols = [Matrix(cholesky(Symmetric(c.kernel)).L) for c in comps]
@@ -538,7 +609,8 @@ function fit_group(
     tau_ml = sqrt.(tau2)
     if reml && fit_tau
         ml = _GroupProblem{T}(r, info, blocks, comps, chols, T(df), prior, false)
-        ml2, _, _, _, _ = _group_solve(ml, tau2, lambda, free, floor2; max_iter, tol)
+        ml2, _, _, ml_ok, _ = _group_solve(ml, tau2, lambda, free, floor2; max_iter, tol)
+        ml_ok || @warn("fit_group: the maximum-likelihood variances did not converge")
         tau_ml = sqrt.(ml2)
     end
     interval = fill(T(NaN), G, 2)
@@ -569,15 +641,18 @@ function fit_group(
         end
         # γ without subject `s`.
         A_rest = Symmetric(pass.A - Xs' * t.W * Xs)
-        F_rest = cholesky(A_rest; check=false)
-        issuccess(F_rest) && cond(A_rest) < 1 / sqrt(eps(T)) || continue
-        C_rest = inv(F_rest)
+        # Identified by the others: judged on the scale of the full fit, so
+        # that the units of a covariate do not matter.
+        unit = inv.(sqrt.(diag(pass.A)))
+        minimum(eigvals(Symmetric(unit .* A_rest .* unit'))) > sqrt(eps(T)) || continue
+        C_rest = inv(cholesky(A_rest))
         centre = Xs * (C_rest * (pass.c - Xs' * t.u))
         spread = Xs * C_rest * Xs'
         refit_mean[:, s] .= centre
         refit_cov[:, :, s] .= Omega ./ lambda[s] .+ (spread .+ spread') ./ 2
-        F_s = cholesky(Symmetric(info[:, :, s]); check=false)
-        if issuccess(F_s)
+        values = eigvals(Symmetric(info[:, :, s]))
+        if minimum(values) > 1e-10 * maximum(values)
+            F_s = cholesky(Symmetric(info[:, :, s]))
             own = F_s \ r[:, s]
             own_var = diag(inv(F_s))
             loo_z[:, s] .= (own .- centre) ./ sqrt.(diag(Omega) .+ diag(spread) .+ own_var)

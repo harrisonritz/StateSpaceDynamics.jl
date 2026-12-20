@@ -314,7 +314,8 @@ end
     scaled = [
         (;
             names=s.names,
-            natural=s.natural ./ sqrt.(kappa),
+            natural=(s.information ./ sqrt.(kappa) ./ sqrt.(kappa)') *
+                    (Symmetric(s.information) \ s.natural),
             information=s.information ./ sqrt.(kappa) ./ sqrt.(kappa)',
         ) for s in sums
     ]
@@ -416,4 +417,104 @@ end
         [(; names, natural=s.natural ./ k, information=s.information ./ k) for s in h]
     @test calibrate_summaries(rescale(A2), rescale(B2)).kappa[1] ≈
         calibrate_summaries(A2, B2).kappa[1] / k rtol = 1e-8
+end
+
+@testset "fit_group: regressions from the review of the solver" begin
+    rng = StableRNG(12)
+    S, d = 30, 2
+    sums = fg_subjects(rng, S, d; gamma=[3.0, -2.0], Omega=0.25 * Matrix(1.0I, d, d))
+    # The calibration leaves the subjects' estimates, and so γ's scale, alone.
+    base = fit_group(sums; df=Inf, intervals=false)
+    for kappa in (4.0, 0.25, [4.0, 0.5])
+        gp = fit_group(sums; df=Inf, info_scale=kappa, intervals=false)
+        @test gp.gamma ≈ base.gamma atol = 0.15
+        wide = fit_group(
+            sums; df=Inf, info_scale=kappa, tau=1e4, fit_tau=false, intervals=false
+        )
+        own = reduce(hcat, [Symmetric(s.information) \ s.natural for s in sums])
+        @test wide.subject_mean ≈ own rtol = 1e-6
+    end
+    @test fit_group(sums; df=Inf, info_scale=4.0, intervals=false).gamma_cov[1, 1] >
+        base.gamma_cov[1, 1]
+
+    # Plain steps do not lower the objective with Student-t scales.
+    for (dd, SS, df, reml) in
+        ((20, 12, 4.0, false), (20, 30, 1.0, false), (40, 30, 4.0, true))
+        many = fg_subjects(rng, SS, dd; info=1000.0)
+        gp = fit_group(many; df, reml, intervals=false, sd_prior=(0.5, 2.0))
+        @test gp.converged
+        @test minimum(diff(gp.trace)) > -1e-7 * abs(last(gp.trace))
+        comps = SSD._group_components(Float64, nothing, nothing, ["c$j" for j in 1:dd])
+        _, r, info, _ = SSD._group_inputs(Float64, many, true)
+        prob = SSD._GroupProblem{Float64}(
+            r,
+            info,
+            [Matrix(1.0I, dd, dd) for _ in 1:SS],
+            comps,
+            [Matrix(1.0I, dd, dd)],
+            df,
+            (0.5, 2.0),
+            reml,
+        )
+        t2, lam, values = [1e-3], ones(SS), Float64[]
+        for _ in 1:40
+            t2, lam, value, _ = SSD._group_step(prob, t2, lam, trues(1), 1e-13)
+            push!(values, value)
+        end
+        @test minimum(diff(values)) > -1e-7 * abs(last(values))
+    end
+
+    # The start does not decide which variances end at zero.
+    for trial in 1:25
+        few = fg_subjects(rng, 5, 4; Omega=Diagonal([0.3, 0.3, 0.0, 0.0]), info=4.0)
+        comps = ["a" => [1, 2], "b" => [3, 4]]
+        gp = fit_group(few; df=Inf, components=comps, intervals=false)
+        far = fit_group(few; df=Inf, components=comps, tau=30.0, intervals=false)
+        @test far.objective ≈ gp.objective atol = 1e-5
+        low = fit_group(few; df=Inf, components=comps, tau=1e-4, intervals=false)
+        @test low.objective ≈ gp.objective atol = 1e-5
+        obj(v) = -fg_brute(few, fg_eye(5, 4), Diagonal(repeat(exp.(v); inner=2)))[1]
+        res = optimize(obj, [-1.0, -1.0], NelderMead(), Optim.Options(; iterations=3000))
+        @test gp.objective >= -Optim.minimum(res) - 1e-5
+    end
+
+    # A covariate in large units still gives refit priors.
+    x = hcat(ones(S), 1e5 .* randn(rng, S))
+    big = fit_group(sums, x; df=Inf, intervals=false)
+    @test all(isfinite, big.refit_mean) && all(isfinite, big.loo_z)
+
+    # A numerically singular information has no z-scores; a natural parameter
+    # outside its range is refused.
+    P = [1.0 1.0; 1.0 1.0] ./ 2
+    flat = copy(sums)
+    for s in 1:4
+        flat[s] = (;
+            names=sums[s].names,
+            natural=P * sums[s].natural,
+            information=P * sums[s].information * P,
+        )
+    end
+    gp = fit_group(flat; df=Inf, intervals=false)
+    @test all(isnan, gp.loo_z[:, 1:4]) && all(isfinite, gp.loo_z[:, 5:end])
+    out = copy(sums)
+    out[1] = (; names=sums[1].names, natural=[1.0, -1.0], information=P)
+    @test_throws ArgumentError fit_group(out; df=Inf, intervals=false)
+    @test_throws ArgumentError fit_group(sums; kernels=Dict("typo" => Matrix(1.0I, 2, 2)))
+end
+
+@testset "calibrate_summaries: a direction one half alone does not see" begin
+    rng = StableRNG(13)
+    names = ["c1", "c2"]
+    IA = [4.0 3.0; 3.0 4.0]
+    A, B = NamedTuple[], NamedTuple[]
+    for s in 1:400
+        theta = [randn(rng), 3.0]
+        estA = theta + cholesky(inv(IA)).L * randn(rng, 2)
+        estB = theta[1] + randn(rng) / 2
+        push!(A, (; names, natural=IA * estA, information=IA))
+        push!(B, (; names, natural=[4.0 * estB, 0.0], information=[4.0 0.0; 0.0 0.0]))
+    end
+    cal = calibrate_summaries(A, B)
+    @test all(cal.dof .== 1)
+    @test 0.8 < cal.kappa[1] < 1.2
 end

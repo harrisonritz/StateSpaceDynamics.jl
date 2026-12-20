@@ -62,9 +62,12 @@ function calibrate_summaries(halves_A, halves_B; groups=nothing, rtol::Real=1e-8
         A, B = Symmetric(IA[:, :, s]), Symmetric(IB[:, :, s])
         Z = _informed_subspace(A, B, rtol)
         size(Z, 2) == 0 && continue
-        ZA, ZB = Symmetric(Z' * A * Z), Symmetric(Z' * B * Z)
-        delta = Z * (ZA \ (Z' * rA[:, s]) - ZB \ (Z' * rB[:, s]))
-        cov = Z * (inv(ZA) + inv(ZB)) * Z'
+        # Each half's marginal estimate and covariance on those directions: a
+        # direction only one half misses is integrated out of the other, not
+        # set to zero.
+        PA, PB = pinv(A; rtol), pinv(B; rtol)
+        delta = Z * (Z' * (PA * rA[:, s] - PB * rB[:, s]))
+        cov = Z * (Z' * (PA + PB) * Z) * Z'
         for (g, comp) in enumerate(comps)
             # The group's directions that lie in the informed subspace.
             F = svd(Z[comp.indices, :]')

@@ -277,10 +277,16 @@ information and a variance at zero are both allowed. The objective is the
 log of the restricted marginal likelihood of the summaries with the `τ`
 prior; for finite `df` it is a lower bound (the posterior of `θ_s` and `λ_s`
 is factorised; about 0.08 nats a subject below the exact value in a test at
-`df = 3`). EM reaches a variance of zero only sublinearly, so every tenth
-iteration a falling variance is moved to its floor when the objective is no
-lower there. `γ`'s covariance is conditional on the fitted variances and
-scales.
+`df = 3`, 0.12 at `df = 4` in the review). Each EM step updates the scales
+first and then the variances at the new scales (updated together, the two
+can lower the objective). EM moves a small variance by steps in proportion
+to the variance itself, so near zero it neither leaves nor arrives: between
+runs of EM, each variance is searched along its own axis (Brent, down to a
+floor). `γ`'s covariance is conditional on the fitted variances and scales.
+A review of the first version (2026-12-20) found and these fixed: the
+calibration scaling moved every subject's estimate by `√κ`; variances stuck
+at the floor with an interior optimum; `calibrate_summaries` biased when one
+half alone misses a direction; refit priors lost to a covariate's units.
 
 Each subject enters as its natural parameters `(r_s, I_s)`, so the surrogate
 stays valid where `θ̃_s` is not a mode and `I_s` is never inverted. Subjects
@@ -340,10 +346,11 @@ the data-only estimates `θ̂_h = I_h⁺ r_h` on the subspace where both halves 
 well conditioned (never the VB means, which carry the subject's own `β`
 prior), the whitened statistic
 `(θ̂_A − θ̂_B)' (I_A⁺ + I_B⁺)⁻¹ (θ̂_A − θ̂_B)` per group gives `κ_g` (1 when the
-summaries are calibrated). `fit_group(...; info_scale = κ)` scales both
-natural parameters, `I_s → S I_s S`, `r_s → S r_s` with
-`S = blockdiag(κ_g^{−½})`, which keeps each subject's implied estimate where
-it was. It applies `κ < 1` as well as `κ > 1`. Half the data overstates the
+summaries are calibrated). `fit_group(...; info_scale = κ)` scales the
+information, `I_s → S I_s S` with `S = blockdiag(κ_g^{−½})`, and sets
+`r_s → S I_s S I_s⁺ r_s`, which keeps each subject's implied estimate where
+it was. A direction that only one half misses is integrated out of the other
+half's estimate (its marginal, `I⁺`), not set to zero. It applies `κ < 1` as well as `κ > 1`. Half the data overstates the
 full-data error from `Ĥ` and from non-quadratic likelihoods, so the per-trial
 sandwich from `marginal_score(...; per_trial=true)` is reported beside it as a
 cross-check.
@@ -432,7 +439,17 @@ cross-check.
 - [ ] **V6** (a script, not CI): the rounds (`fit_group`, re-expansion, the
   refit prior) against HMC on the exact likelihood at `k = 3–8` with 30
   subjects, `H` integrated or sampled on V3's gauge slice. The main small-`k`
-  check of dynameg's rounds.
+  check of dynameg's rounds. (2026-12-20: `rounds_small.jl` runs the rounds
+  end to end without the HMC reference: 24 subjects from a ground-truth LDS
+  at `k = 4`, fits, `mean_summary`, `fit_group`, refits under
+  `set_given_prior!` from `seed!`, and a second pool. One seed
+  (`rounds_small.txt`): `γ` within 2 standard errors of the truth on all five
+  coefficients, both `τ` inside their intervals, the group's posterior means
+  closer to the truth than the independent fits' (RMSE 0.034 against 0.037).
+  The second pool moves `γ` by up to 0.5 of a standard error and lowers both
+  `τ` by about 6 %, and its posterior means are no better (0.036): how much
+  a summary depends on its expansion point is the open question for the
+  rounds.)
 
 ## 8. Files
 
@@ -730,3 +747,5 @@ existing dynameg fit holds or means, dynameg bumps `CONSTRAINED_VERSION`.
   (§4, §5), tested against a brute-force restricted likelihood (V1).
 - 2026-12-20: S5's given prior on `[m; β]` covers every coefficient jointly
   (not a subset), and replaces the basis's own priors while set.
+- 2026-12-20: `fit_group` reviewed and fixed (§4); the rounds run end to end
+  at small size (`rounds_small.jl`, §7 V6).
