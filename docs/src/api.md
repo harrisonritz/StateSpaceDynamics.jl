@@ -342,6 +342,15 @@ set_given_prior!
 clear_given_prior!
 ```
 
+### Mean summaries
+
+```@docs
+mean_design
+mean_summary
+StateSpaceDynamics.MeanSummary
+laplace_objective
+```
+
 
 ## Internals
 

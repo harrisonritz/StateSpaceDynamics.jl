@@ -1,0 +1,28 @@
+k=2 r=4 rscale=1 (signal/noise per channel ≈ 1.40): full mode |∇| = 8.9e-11
+  names:                 ["m", "pair12", "from1to3"]
+  I_full diag:           [7.479, 1.103, 0.5263]
+  I_cond diag (H held):  [7.482, 1.104, 0.5266]
+  mean_summary diag:     [7.48, 1.103, 0.5269]
+  eig(I_cond, I_full):   [1.0, 1.0, 1.025]
+  variance ratio (full/cond) per coefficient: [1.001, 1.024, 1.024]
+k=3 r=4 rscale=1 (signal/noise per channel ≈ 1.07): full mode |∇| = 1.5e-02
+  names:                 ["m", "pair12", "from1to3"]
+  I_full diag:           [19.32, 4.485, 3.957]
+  I_cond diag (H held):  [19.35, 4.527, 3.994]
+  mean_summary diag:     [18.8, 3.759, 1.682]
+  eig(I_cond, I_full):   [1.001, 1.007, 1.01]
+  variance ratio (full/cond) per coefficient: [1.001, 1.007, 1.007]
+k=2 r=4 rscale=10 (signal/noise per channel ≈ 0.27): full mode |∇| = 1.1e-13
+  names:                 ["m", "pair12", "from1to3"]
+  I_full diag:           [10.55, 1.4, 0.7781]
+  I_cond diag (H held):  [10.61, 1.419, 0.7833]
+  mean_summary diag:     [10.57, 1.396, 0.7815]
+  eig(I_cond, I_full):   [1.003, 1.006, 1.806]
+  variance ratio (full/cond) per coefficient: [1.005, 1.796, 1.777]
+k=3 r=4 rscale=10 (signal/noise per channel ≈ 0.40): full mode |∇| = 3.1e-13
+  names:                 ["m", "pair12", "from1to3"]
+  I_full diag:           [34.31, 7.73, 5.94]
+  I_cond diag (H held):  [35.92, 8.101, 6.464]
+  mean_summary diag:     [35.27, 7.757, 6.085]
+  eig(I_cond, I_full):   [1.019, 1.032, 1.132]
+  variance ratio (full/cond) per coefficient: [1.064, 1.049, 1.053]

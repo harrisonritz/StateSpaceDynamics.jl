@@ -1,0 +1,16 @@
+threads: 1, BLAS threads: 2
+bins per trial: 50; trials: 40 at k = 8, 40 at k = 16, 40 at k = 32, 84 at k = 48, 149 at k = 64
+    k    d   E-step s      HVP s   polish  CG(pol)    CG(I)    max res    total s       HVPs
+    8    5     0.0009     0.0031       15       18      110    8.8e-07      16.43        144
+   16    5     0.0027     0.0067       16       28      118    9.7e-07       1.29        163
+   32    5     0.0128     0.0200       16       29      150    9.0e-07       3.83        196
+   48    5     0.0816     0.0498       16       32      151    9.7e-07      11.10        200
+   64    5     0.0582     0.1700       16       28      140    9.6e-07      32.99        185
+extrapolation to 560 × 200 at d = 35, with this machine's rate at k = 64 (11.2 GFLOP/s by the E-step count), 28.0 CG iterations per column:
+  k =  64: one E-step 0.746 s; information solve FD placeholder (2 E-steps): 0.406 h on one core
+  k =  64: one E-step 0.746 s; information solve tangent (≈1.5 E-steps): 0.304 h on one core
+  k = 128: one E-step 3.17 s; information solve FD placeholder (2 E-steps): 1.73 h on one core
+  k = 128: one E-step 3.17 s; information solve tangent (≈1.5 E-steps): 1.29 h on one core
+  k = 256: one E-step 14.2 s; information solve FD placeholder (2 E-steps): 7.72 h on one core
+  k = 256: one E-step 14.2 s; information solve tangent (≈1.5 E-steps): 5.79 h on one core
+(the k = 8 total includes compilation)
