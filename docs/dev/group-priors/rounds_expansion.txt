@@ -1,0 +1,57 @@
+# rounds_expansion.jl, 2026-12-20, seeds 1 to 4 (24 subjects, 20 trials)
+seed 1: 24 subjects; the refit changes sqrt(tr U tr V) by a factor 1.03–1.18 (median 1.10)
+  the refit moves each centre by RMSE 0.0196
+  relative change of R from round 0: the refits 0.0312, the longer fits 0.0305
+  relative change of R from round 0: the converged fits 0.1000
+  set      γ moved by (se)  tau ratios        error of the posterior means
+  round 0                -  -                 0.0340   z of γ against the truth: m -1.74, rms 1.59
+  refit               0.49  [0.935, 0.936]    0.0362   z of γ against the truth: m -1.38, rms 1.49
+  centre              0.47  [0.953, 0.949]    0.0360   z of γ against the truth: m -1.36, rms 1.49
+  weights             0.50  [0.934, 0.932]    0.0363   z of γ against the truth: m -1.29, rms 1.48
+  held                0.52  [0.953, 0.945]    0.0362   z of γ against the truth: m -1.26, rms 1.47
+  moved               0.06  [0.983, 0.989]    0.0341   z of γ against the truth: m -1.81, rms 1.61
+  longer              0.36  [1.128, 1.041]    0.0362   z of γ against the truth: m -1.31, rms 1.39
+  converged           0.74  [1.435, 1.173]    0.0497   z of γ against the truth: m -0.92, rms 1.17
+  truth               0.84  [0.985, 1.046]    0.0295   z of γ against the truth: m -0.90, rms 1.24
+seed 2: 24 subjects; the refit changes sqrt(tr U tr V) by a factor 1.00–1.25 (median 1.08)
+  the refit moves each centre by RMSE 0.0192
+  relative change of R from round 0: the refits 0.0300, the longer fits 0.0281
+  relative change of R from round 0: the converged fits 0.0801
+  set      γ moved by (se)  tau ratios        error of the posterior means
+  round 0                -  -                 0.0321   z of γ against the truth: m -1.21, rms 1.19
+  refit               0.45  [0.996, 0.938]    0.0356   z of γ against the truth: m -0.91, rms 1.12
+  centre              0.44  [1.002, 0.95]     0.0351   z of γ against the truth: m -0.92, rms 1.12
+  weights             0.48  [0.991, 0.936]    0.0359   z of γ against the truth: m -0.85, rms 1.12
+  held                0.47  [0.997, 0.948]    0.0353   z of γ against the truth: m -0.86, rms 1.12
+  moved               0.02  [0.994, 0.989]    0.0326   z of γ against the truth: m -1.23, rms 1.19
+  longer              0.32  [1.071, 1.032]    0.0333   z of γ against the truth: m -0.93, rms 1.11
+  converged           1.01  [1.243, 1.085]    0.0399   z of γ against the truth: m -0.61, rms 1.15
+  truth               1.63  [1.004, 1.106]    0.0297   z of γ against the truth: m  0.42, rms 1.01
+seed 3: 24 subjects; the refit changes sqrt(tr U tr V) by a factor 1.03–1.14 (median 1.09)
+  the refit moves each centre by RMSE 0.0159
+  relative change of R from round 0: the refits 0.0272, the longer fits 0.0295
+  relative change of R from round 0: the converged fits 0.0818
+  set      γ moved by (se)  tau ratios        error of the posterior means
+  round 0                -  -                 0.0344   z of γ against the truth: m  0.28, rms 0.44
+  refit               0.63  [0.98, 0.977]     0.0362   z of γ against the truth: m  0.92, rms 0.68
+  centre              0.63  [0.984, 0.984]    0.0364   z of γ against the truth: m  0.92, rms 0.68
+  weights             0.71  [0.978, 0.974]    0.0364   z of γ against the truth: m  1.00, rms 0.71
+  held                0.71  [0.982, 0.982]    0.0366   z of γ against the truth: m  1.00, rms 0.72
+  moved               0.03  [0.997, 0.993]    0.0342   z of γ against the truth: m  0.25, rms 0.43
+  longer              0.50  [1.049, 1.061]    0.0371   z of γ against the truth: m  0.76, rms 0.58
+  converged           1.37  [1.096, 1.18]     0.0487   z of γ against the truth: m  1.54, rms 0.92
+  truth               1.00  [0.979, 0.985]    0.0329   z of γ against the truth: m  1.20, rms 0.87
+seed 4: 24 subjects; the refit changes sqrt(tr U tr V) by a factor 1.03–1.13 (median 1.08)
+  the refit moves each centre by RMSE 0.0146
+  relative change of R from round 0: the refits 0.0293, the longer fits 0.0316
+  relative change of R from round 0: the converged fits 0.0954
+  set      γ moved by (se)  tau ratios        error of the posterior means
+  round 0                -  -                 0.0351   z of γ against the truth: m -1.85, rms 1.37
+  refit               0.42  [0.981, 0.987]    0.0368   z of γ against the truth: m -1.46, rms 1.34
+  centre              0.42  [0.983, 0.99]     0.0368   z of γ against the truth: m -1.46, rms 1.35
+  weights             0.47  [0.98, 0.985]     0.0369   z of γ against the truth: m -1.40, rms 1.34
+  held                0.47  [0.982, 0.989]    0.0368   z of γ against the truth: m -1.40, rms 1.34
+  moved               0.04  [0.997, 0.997]    0.0352   z of γ against the truth: m -1.88, rms 1.37
+  longer              0.34  [1.039, 1.043]    0.0377   z of γ against the truth: m -1.48, rms 1.30
+  converged           0.87  [1.191, 1.141]    0.0484   z of γ against the truth: m -1.01, rms 1.29
+  truth               1.61  [0.896, 1.044]    0.0331   z of γ against the truth: m -0.26, rms 1.24

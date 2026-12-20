@@ -241,6 +241,22 @@ natural   r = I θ̃ + a
   *(to check)*.
 - **Conditioned, not integrated:** `Ĥ`, `R`, `[d D]`, `Λ_D` and the kernel weights
   `w_s` (so `U`, `V`). The `Ĥ` approximation is unmeasured for `θ` (§9).
+  **Holding `R̂` is not safe** (2026-12-20, `rounds_expansion.jl`,
+  `rounds_calibration.jl`; `k = 4`, fixed basis, 24 subjects, 3 to 4 seeds).
+  The split between `R` on the emission's columns and `Q` is weakly
+  identified: EM creeps along it for thousands of iterations, and the spread
+  of that block of `R̂` between subjects grows from 0.03 at 40 iterations to
+  0.09 at 2480 (truth 0.5). Summaries of fits run for 480 iterations instead
+  of 40 give a pool with `τ` 10 to 40 % higher and subject estimates much
+  further from the truth (RMSE 0.040 to 0.050 against 0.032 to 0.035), while
+  summaries with `R` and `P0` at their true values are the best (0.030 to
+  0.033). A summary's centre and its `U`, `V` matter little (`γ` moves by
+  0.02 to 0.06 of a standard error). The split-half calibration sees it
+  (`κ` about 1 at 40 iterations, 1.9 to 2.8 at 480) and brings `τ` back
+  towards the truth, but cannot repair the subject estimates (0.042 to
+  0.045). Options: profile `R` (at least its block on the emission's
+  columns) in the summary, which needs the emission-direction derivatives of
+  S7; or hold `R` at a value regularised across subjects. Open, for the user.
 - **Output** (`MeanSummary`): `θ̃`, `r`, `I`, `a`, the coefficient names,
   the descriptive eigenvalues of `Â*`, the value of the profiled Laplace
   objective at the polished point (plug-in NLL, `log N(vec Â*; Fθ̃, Σ_E)` and
@@ -753,3 +769,7 @@ existing dynameg fit holds or means, dynameg bumps `CONSTRAINED_VERSION`.
   (not a subset), and replaces the basis's own priors while set.
 - 2026-12-20: `fit_group` reviewed and fixed (§4); the rounds run end to end
   at small size (`rounds_small.jl`, §7 V6).
+- 2026-12-20: the second pool of `rounds_small.jl` moved because the refits
+  moved `R̂`, which the summaries hold; a summary's centre and prior weights
+  matter little. Holding a subject's fitted `R` makes the pool depend on how
+  long the fits ran (§3). Profiling `R` is recommended; not yet decided.
