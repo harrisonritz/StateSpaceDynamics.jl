@@ -254,7 +254,45 @@ end
         @test all(isfinite, collect(trace))
         @test all(isfinite, fresh.rows.weights) && all(isfinite, fresh.mean_basis.mean)
     end
-    # Another structure is refused.
+    # A seeded fit carries on exactly as the saved one would have; a given
+    # prior set on a seeded prior (a refit) has a finite first bound.
+    Φ2, H2, truth2 = kd_system(rng; k=4, r=4, p=12)
+    data = rand(rng, truth2, fill(50, 6))[2]
+    first_prior = build(4, 4; learned=false)
+    lds = kd_model(rng, Φ2, H2; learned=false, A_prior=first_prior)
+    fit!(lds, data; max_iter=8, progress=false)
+    saved = prior_state(first_prior)
+    resumed = deepcopy(lds)
+    resumed.state_model.A_prior = build(4, 4; learned=false)
+    seed!(resumed.state_model.A_prior, saved)
+    fit!(resumed, data; max_iter=6, progress=false)
+    same_object = deepcopy(lds)
+    fit!(same_object, data; max_iter=6, progress=false)
+    @test resumed.state_model.A ≈ same_object.state_model.A rtol = 1e-8
+    @test resumed.state_model.Q ≈ same_object.state_model.Q rtol = 1e-8
+    refit = deepcopy(lds)
+    refit.state_model.A_prior = build(4, 4; learned=false)
+    seed!(refit.state_model.A_prior, saved)
+    set_given_prior!(
+        refit.state_model.A_prior,
+        zeros(9),
+        Matrix(4.0I, 9, 9);
+        names=Symbol.(vcat("m", first_prior.mean_basis.names)),
+    )
+    @test isfinite(elbo(refit, data))
+    trace = fit!(refit, data; max_iter=6, progress=false)
+    @test all(isfinite, collect(trace)) && kd_nondecreasing(trace)
+    @test kernel_weights(refit.state_model.A_prior).m_sd > 0
+    @test kernel_weights(first_prior).m_sd == 0
+
+    # Another structure is refused, and leaves the prior as it was.
+    target = build(6, 6; learned=false)
+    before = prior_state(target)
+    @test_throws DimensionMismatch seed!(target, saved)
+    @test !target.rows.initialized
+    @test isequal(prior_state(target).rows.weights, before.rows.weights)
+    bad = merge(saved, (; m=NaN))
+    @test_throws ArgumentError seed!(build(4, 4; learned=false), bad)
     a = build(4, 4; learned=false)
     KDSSD._initialize_prior!(a.rows, kd_spd(rng, 4))
     KDSSD._initialize_prior!(a.cols, kd_spd(rng, 4))

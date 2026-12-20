@@ -603,6 +603,14 @@ function set_given_prior!(
     kp.mean_basis === nothing || append!(own, kp.mean_basis.names)
     d = length(own)
     d > 0 || throw(ArgumentError("the prior's mean has no coefficients"))
+    names === nothing ||
+        allunique(own) ||
+        throw(
+            ArgumentError(
+                "the mean's coefficients ($(join(own, ", "))) are not uniquely named, " *
+                "so they cannot be matched by name",
+            ),
+        )
     length(centre) == d && size(precision) == (d, d) || throw(
         DimensionMismatch(
             "the mean has $d coefficients ($(join(own, ", "))); the given prior " *
@@ -611,7 +619,7 @@ function set_given_prior!(
     )
     order = collect(1:d)
     if names !== nothing
-        given_names = collect(String, names)
+        given_names = String.(collect(names))
         length(given_names) == d && Set(given_names) == Set(own) || throw(
             ArgumentError(
                 "names must be the mean's coefficients ($(join(own, ", "))) in some order",
@@ -719,14 +727,16 @@ end
     kernel_weights(prior::KernelMNPrior) -> NamedTuple
 
 The fitted weights of the receiver (`rows`) and sender (`cols`) kernel priors,
-the mean's scale `m` and its basis's coefficients (`mean`,
-[`mean_coefficients`](@ref); `nothing` without one).
+the mean's scale `m`, its posterior standard deviation `m_sd` (zero unless the
+mean has a given prior, [`set_given_prior!`](@ref)) and its basis's
+coefficients (`mean`, [`mean_coefficients`](@ref); `nothing` without one).
 """
 function kernel_weights(kp::KernelMNPrior)
     return (;
         rows=kernel_weights(kp.rows),
         cols=kernel_weights(kp.cols),
         m=kp.m,
+        m_sd=sqrt(max(kp.m_var, zero(kp.m_var))),
         mean=mean_coefficients(kp),
     )
 end
@@ -782,11 +792,19 @@ function _seed_weights!(prior::KernelPrior{T}, state, what) where {T<:Real}
         for f in _TREE_STATE
             value = getfield(saved, f)
             if f === :unit_structure
+                (value === nothing) == (tree.unit_structure === nothing) || throw(
+                    ArgumentError(
+                        "the saved $what tree and this one differ in unit kernels"
+                    ),
+                )
                 tree.unit_structure = deepcopy(value)
             elseif isconst(typeof(tree), f)
                 _restore!(getfield(tree, f), value, "tree's $f")
             else
-                setfield!(tree, f, deepcopy(value))
+                current = getfield(tree, f)
+                size(current) == size(value) ||
+                    throw(DimensionMismatch("the saved $what tree's $f has another size"))
+                setfield!(tree, f, convert(typeof(current), value))
             end
         end
     end
@@ -801,7 +819,9 @@ Everything a fit has put into a [`KernelMNPrior`](@ref), as copies: the
 receiver and sender priors' weights, their covariance and every fitted field
 of their trees (`rows`, `cols`), the mean's `m`, the state of its
 [`MNMeanBasis`](@ref) (`mean_basis`: `q(β)`, `μ`, `τ` and the Student-t
-scales) and the latent ridge. [`seed!`](@ref) puts it back.
+scales), the latent ridge, the posterior `q(A)` with the smoother's `excess`,
+and the count of iterations (which times the trees' updates under
+`tree_every`). [`seed!`](@ref) puts it back.
 """
 function prior_state(kp::KernelMNPrior)
     mb = kp.mean_basis
@@ -818,6 +838,9 @@ function prior_state(kp::KernelMNPrior)
         m_cov=copy(kp.m_cov),
         mean_basis=basis,
         latent_ridge=kp.latent_ridge === nothing ? nothing : copy(kp.latent_ridge),
+        posterior=deepcopy(kp.posterior),
+        excess=copy(kp.excess),
+        iteration=kp.iteration,
     )
 end
 
@@ -826,25 +849,32 @@ end
 
 Restore a state saved by [`prior_state`](@ref) into a prior of the same
 structure (the same kernels, trees and mean basis), so that a fit goes on from
-it: the weights are taken as fitted, and the fit's start does not re-centre
-them. The posterior `q(A)` is not part of the state; the fit's start computes
-it from the model it is given. The latent ridge is in the coordinates of the
-latents of the saved fit, so seed a model that starts from that fit's
-parameters. A given prior ([`set_given_prior!`](@ref)) is not part of the
-state either.
+it as the saved fit would have: the weights are taken as fitted, and the fit's
+start does not re-centre them. The latent ridge and `q(A)` are in the
+coordinates of the saved fit's latents, so seed a model that starts from that
+fit's parameters. A given prior ([`set_given_prior!`](@ref)) is not part of
+the state. Only this prior's state is restored: priors on `Q`, `B` or the
+loading keep their own. A state that does not fit is refused and leaves the
+prior as it was.
 """
 function seed!(kp::KernelMNPrior{T}, state) where {T<:Real}
-    (kp.mean_basis === nothing) == (state.mean_basis === nothing) ||
+    # On a copy first, so that a state that does not fit changes nothing.
+    _seed!(deepcopy(kp), state)
+    return _seed!(kp, state)
+end
+
+function _seed!(kp::KernelMNPrior{T}, state) where {T<:Real}
+    mb = kp.mean_basis
+    (mb === nothing) == (state.mean_basis === nothing) ||
         throw(ArgumentError("the saved state and this prior differ in having a mean basis"))
+    isfinite(state.m) && isfinite(state.m_var) ||
+        throw(ArgumentError("the saved state's m is not finite"))
     _seed_weights!(kp.rows, state.rows, "receiver")
     if kp.rows !== kp.cols
         state.cols === nothing &&
             throw(ArgumentError("the saved state has one prior for receivers and senders"))
         _seed_weights!(kp.cols, state.cols, "sender")
     end
-    mb = kp.mean_basis
-    (mb === nothing) == (state.mean_basis === nothing) ||
-        throw(ArgumentError("the saved state and this prior differ in having a mean basis"))
     kp.m = T(state.m)
     kp.m_var = T(state.m_var)
     _restore!(kp.m_cov, state.m_cov, "covariance of m")
@@ -854,14 +884,25 @@ function seed!(kp::KernelMNPrior{T}, state) where {T<:Real}
             if f === :started
                 mb.started = value
             else
-                size(value) == size(getfield(mb, f)) ||
+                current = getfield(mb, f)
+                size(value) == size(current) ||
                     throw(DimensionMismatch("the saved mean basis's $f has another size"))
-                setfield!(mb, f, deepcopy(value))
+                setfield!(mb, f, convert(typeof(current), value))
             end
         end
     end
     kp.latent_ridge =
         state.latent_ridge === nothing ? nothing : Matrix{T}(state.latent_ridge)
+    q = state.posterior
+    kp.posterior = if q === nothing
+        nothing
+    else
+        LoadingPosterior{T}(
+            Matrix{T}(q.mean), Matrix{T}(q.left), Matrix{T}(q.right), Matrix{T}(q.var)
+        )
+    end
+    kp.excess = Matrix{T}(state.excess)
+    kp.iteration = Int(state.iteration)
     return kp
 end
 
@@ -1009,6 +1050,13 @@ function _mn_start!(
         end
     end
     _mn_posterior!(kp, Qinv, Syx_c, Sxx_c, Sxx)
+    if kp.given !== nothing && kp.rows.initialized && kp.cols.initialized
+        # A given prior set on fitted weights (a refit): `q(θ)` under it before
+        # the first bound, which has no value while `m` is still a point.
+        U, V = _mn_covariances(kp)
+        _mn_update_mean!(kp, U, V)
+        _mn_posterior!(kp, Qinv, Syx_c, Sxx_c, Sxx)
+    end
     return kp
 end
 
@@ -1029,6 +1077,11 @@ function _mn_bound(kp::KernelMNPrior{T}) where {T<:Real}
     )
     k = size(q.mean, 1)
     U, V = _mn_covariances(kp)
+    if kp.given !== nothing && !isposdef(Symmetric(last(_mn_theta(kp))))
+        # A given prior set after a fit in which `m` was a point: `q(θ)` under
+        # it, without which the bound has no value.
+        _mn_update_mean!(kp, U, V)
+    end
     FU, FV = cholesky(Symmetric(U)), cholesky(Symmetric(V))
     prior_term = -k / 2 * (logdet(FU) + logdet(FV)) - tr(FU \ _mn_row_moment(kp, V)) / 2
     entropy = k * (logabsdet(q.left)[1] + logabsdet(q.right)[1]) + sum(log, q.var) / 2

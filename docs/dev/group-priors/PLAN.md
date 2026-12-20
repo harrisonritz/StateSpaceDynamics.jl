@@ -370,7 +370,11 @@ cross-check.
   the bound and the loading polish's gradient. Tests in
   `test/KernelPrior/GivenMeanPrior.jl`.)
 - [x] **`seed!(kp, state)`** (2026-12-20, with `prior_state(kp)`; `q(A)` is
-  not part of the state, the fit's start recomputes it): restore the whole fitted state of the `A`
+  and the smoother's excess are part of the state, so a seeded fit goes on
+  bit for bit as the saved object would; a state that does not fit is
+  refused and changes nothing. Reviewed: the first bound of a refit was
+  `-Inf` while `m` was still a point, fixed. Not carried: the state of
+  priors on `Q`, `B` or the loading, which the caller restores its own way): restore the whole fitted state of the `A`
   prior, not only its weights. For `rows` and `cols`: `weights`,
   `weights_cov`, `initialized` and every tree field (`centre`, `sd`,
   `root_centre`, `root`, `node_mean`, `node_cov`, `sds`, `corr`, `psi`,
