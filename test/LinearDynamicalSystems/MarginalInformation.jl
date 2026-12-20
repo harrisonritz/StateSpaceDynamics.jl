@@ -18,7 +18,14 @@ function mi_reference_nll(p, ys, us, vs, u0)
     m = size(C, 1)
     nll = zero(
         promote_type(
-            eltype(A), eltype(b), eltype(B), eltype(Q), eltype(P0), eltype(x0), eltype(B0)
+            eltype(A),
+            eltype(b),
+            eltype(B),
+            eltype(Q),
+            eltype(P0),
+            eltype(x0),
+            eltype(B0),
+            eltype(R),
         ),
     )
     for n in eachindex(ys)

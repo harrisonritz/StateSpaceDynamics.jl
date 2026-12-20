@@ -68,14 +68,24 @@ struct MarginalCache{T<:Real,L<:LinearDynamicalSystem{T},D<:Data{T}}
     sws_pool::Vector{SmoothWorkspace{T}}
     suf::SufficientStatistics{T}
     nll::T
+    # whether the emission's noise covariance `R` is among the parameters
+    noise::Bool
     # the tangent smoother's factorizations, built on first use (`_tangent_state`)
     tangent::Base.RefValue{Any}
     lock::ReentrantLock
 end
 
-function MarginalCache(lds, data, tfs, sws_pool, suf, nll)
+function MarginalCache(lds, data, tfs, sws_pool, suf, nll; noise::Bool=false)
     return MarginalCache(
-        lds, data, tfs, sws_pool, suf, nll, Ref{Any}(nothing), ReentrantLock()
+        lds, data, tfs, sws_pool, suf, nll, noise, Ref{Any}(nothing), ReentrantLock()
+    )
+end
+
+# The same cache with `R` among its parameters, or not.
+function _with_noise(cache::MarginalCache, noise::Bool)
+    cache.noise == noise && return cache
+    return MarginalCache(
+        cache.lds, cache.data, cache.tfs, cache.sws_pool, cache.suf, cache.nll; noise
     )
 end
 
@@ -84,7 +94,8 @@ const _InformationEmission{T} = Union{
 }
 
 """
-    information_cache(lds, y; ux0=nothing, ux=nothing, uy=nothing) -> MarginalCache
+    information_cache(lds, y; ux0=nothing, ux=nothing, uy=nothing, noise=false)
+        -> MarginalCache
 
 The exact marginal likelihood `p(y | θ)` of a fitted Gaussian LDS at its
 parameters `θ`, with the latent paths integrated out, and the exact posterior
@@ -101,16 +112,26 @@ values: the extra emission and transition precisions that the uncertainty of
 every prior. That makes the likelihood and its score those of the data alone,
 conditional on the values of the parameters that are not differentiated.
 
+With `noise=true` the emission's noise covariance `R` joins the state model's
+blocks as a parameter: [`marginal_score`](@ref) and
+[`observed_information_mul`](@ref) then have an `R` block, last. The rest of
+the emission (`C`, `d`, `D`) is held either way.
+
 The arrays are copied, so later changes to `lds` do not reach the cache. The
 cache holds one exact E-step (one covariance per trial length, a mean per
 trial). Refused: parameter groups (`depends_on`), composite, Poisson and spline
 emissions, and LQR or switching models.
 """
 function information_cache(
-    lds::LinearDynamicalSystem{T,S,O}, y; ux0=nothing, ux=nothing, uy=nothing
+    lds::LinearDynamicalSystem{T,S,O},
+    y;
+    ux0=nothing,
+    ux=nothing,
+    uy=nothing,
+    noise::Bool=false,
 ) where {T<:Real,S<:GaussianStateModel{T},O<:_InformationEmission{T}}
     plugin = _information_model(lds)
-    return _information_cache(plugin, Data(plugin, y; ux0=ux0, ux=ux, uy=uy))
+    return _information_cache(plugin, Data(plugin, y; ux0=ux0, ux=ux, uy=uy); noise)
 end
 
 #= The cache of a plug-in model (a plain Gaussian LDS without priors, as
@@ -119,12 +140,13 @@ posterior, which is the marginal log-likelihood when no prior enters (to
 rounding; the Kalman filter's `loglikelihood` is the same number). =#
 function _information_cache(
     plugin::LinearDynamicalSystem{T,<:GaussianStateModel{T},<:GaussianObservationModel{T}},
-    data::Data{T},
+    data::Data{T};
+    noise::Bool=false,
 ) where {T<:Real}
     suf, tfs, sws_pool = _estep_once(plugin, data)
     entropy = sum(fs.entropy for fs in tfs.FilterSmooths; init=zero(T))
     nll = -elbo!(plugin, suf, sws_pool[1], entropy)
-    return MarginalCache(plugin, data, tfs, sws_pool, suf, T(nll))
+    return MarginalCache(plugin, data, tfs, sws_pool, suf, T(nll); noise)
 end
 
 function information_cache(lds, y; kwargs...)
@@ -193,13 +215,18 @@ end
 # The score, by Fisher's identity
 # ----------------------------------------------------------------------------
 
-const _SCORE_BLOCKS = (:A, :b, :B, :Q, :x0, :B0, :P0)
+const _SCORE_BLOCKS = (:A, :b, :B, :Q, :x0, :B0, :P0, :R)
+# The blocks that are symmetric matrices.
+const _SYMMETRIC_BLOCKS = (:Q, :P0, :R)
 
 #= The expected sufficient sums the score is linear in, for one trial or a sum
 of trials. With `z_t = [x_t; 1; u_t]`, over the transitions `t → t + 1`:
 `Szz = Σ E[z_t z_t']`, `Sxz = Σ E[x_{t+1} z_t']`, `Sxx = Σ E[x_{t+1} x_{t+1}']`,
 `N` the count; over the first states: `r1 = Σ (x̄_1 − μ_1)`,
-`r1u = Σ (x̄_1 − μ_1) u0'`, `S0 = Σ E[(x_1 − μ_1)(x_1 − μ_1)']`, `n` the count. =#
+`r1u = Σ (x̄_1 − μ_1) u0'`, `S0 = Σ E[(x_1 − μ_1)(x_1 − μ_1)']`, `n` the count;
+and for the noise covariance, over every observation: `See = Σ E[e_t e_t']`,
+`e_t = y_t − d − D v_t − C x_t`, `Nobs` the count (`See` empty and `Nobs` zero
+when it is not asked for). =#
 struct _ScoreMoments{T<:Real}
     Szz::Matrix{T}
     Sxz::Matrix{T}
@@ -209,6 +236,8 @@ struct _ScoreMoments{T<:Real}
     r1u::Matrix{T}
     S0::Matrix{T}
     n::T
+    See::Matrix{T}
+    Nobs::T
 end
 
 function _add_moments(a::_ScoreMoments{T}, b::_ScoreMoments{T}) where {T<:Real}
@@ -221,6 +250,8 @@ function _add_moments(a::_ScoreMoments{T}, b::_ScoreMoments{T}) where {T<:Real}
         a.r1u .+ b.r1u,
         a.S0 .+ b.S0,
         a.n + b.n,
+        a.See .+ b.See,
+        a.Nobs + b.Nobs,
     )
 end
 
@@ -242,8 +273,18 @@ function _trial_covariance_sums(fs::FilterSmooth{T}) where {T<:Real}
     return before, after, lag, Matrix{T}(view(P, :, :, 1))
 end
 
+# A trial's observations less the emission's offset and inputs, `y − d − D v`.
+function _trial_observations(cache::MarginalCache{T}, n::Int) where {T<:Real}
+    om = cache.lds.obs_model
+    Y = Matrix{T}(cache.data.y[n]) .- om.d
+    size(om.D, 2) > 0 && (Y .-= om.D * cache.data.uy[n])
+    all(isfinite, Y) ||
+        throw(ArgumentError("the noise covariance's block needs observations without gaps"))
+    return Y
+end
+
 function _trial_moments(
-    cache::MarginalCache{T}, n::Int, sums::IdDict{Any,Any}
+    cache::MarginalCache{T}, n::Int, sums::IdDict{Any,Any}; noise::Bool=cache.noise
 ) where {T<:Real}
     sm = cache.lds.state_model
     fs = cache.tfs[n]
@@ -274,14 +315,43 @@ function _trial_moments(
     μ1 = isempty(sm.B0) ? sm.x0 : sm.B0 * u0
     r1 = x[:, 1] .- μ1
     S0 = first .+ r1 * r1'
-    return _ScoreMoments{T}(Szz, Sxz, Sxx, T(steps - 1), r1, r1 * u0', S0, one(T))
+    See, Nobs = zeros(T, 0, 0), zero(T)
+    if noise
+        C = cache.lds.obs_model.C
+        E = _trial_observations(cache, n) .- C * x
+        See = E * E' .+ C * (after .+ first) * C'
+        Nobs = T(steps)
+    end
+    return _ScoreMoments{T}(
+        Szz, Sxz, Sxx, T(steps - 1), r1, r1 * u0', S0, one(T), See, Nobs
+    )
 end
 
 _sym_part(X::AbstractMatrix) = Matrix(Symmetric((X .+ X') ./ 2))
 
+# A symmetric matrix restricted to the entries the emission lets `R` have: all
+# of them, its diagonal (`R_diagonal`) or its blocks (`R_blocks`).
+function _noise_project(om::GaussianObservationModel, X::AbstractMatrix{T}) where {T<:Real}
+    S = _sym_part(X)
+    om.R_diagonal && return Matrix(Diagonal(diag(S)))
+    om.R_blocks === nothing && return S
+    out = zeros(T, size(S))
+    for block in om.R_blocks
+        out[block, block] .= view(S, block, block)
+    end
+    return out
+end
+
+# Whether entry `(i, j)` of `R` is free.
+function _noise_free(om::GaussianObservationModel, i::Int, j::Int)
+    om.R_diagonal && return i == j
+    om.R_blocks === nothing && return true
+    return any(block -> i in block && j in block, om.R_blocks)
+end
+
 # The score of the blocks asked for, from the sufficient sums.
 function _score_from_moments(
-    sm::GaussianStateModel{T}, s::_ScoreMoments{T}, blocks
+    sm::GaussianStateModel{T}, s::_ScoreMoments{T}, blocks, om=nothing
 ) where {T<:Real}
     k, m = size(sm.A, 1), size(sm.B, 2)
     Qi = inv(cholesky(Symmetric(Matrix(sm.Q))))
@@ -303,8 +373,11 @@ function _score_from_moments(
             P0i * s.r1
         elseif block === :B0
             P0i * s.r1u
-        else # :P0
+        elseif block === :P0
             _sym_part((P0i * s.S0 * P0i .- s.n .* P0i) ./ 2)
+        else # :R
+            F = inv(cholesky(Symmetric(Matrix(om.R))))
+            _noise_project(om, (F * s.See * F .- s.Nobs .* F) ./ 2)
         end
         push!(pairs, block => value)
     end
@@ -322,11 +395,17 @@ function _model_blocks(sm::GaussianStateModel)
         B0=!isempty(sm.B0),
         P0=true,
     )
-    return Tuple(b for b in _SCORE_BLOCKS if present[b])
+    return Tuple(b for b in _SCORE_BLOCKS if b !== :R && present[b])
+end
+# The cache's blocks: the state model's, and `R` when it is a parameter.
+function _model_blocks(cache::MarginalCache)
+    blocks = _model_blocks(cache.lds.state_model)
+    return cache.noise ? (blocks..., :R) : blocks
 end
 
-function _score_blocks(sm::GaussianStateModel, blocks)
-    present = _model_blocks(sm)
+# `allow_noise`: whether `R` may be named for a cache without it.
+function _score_blocks(cache::MarginalCache, blocks; allow_noise::Bool=false)
+    present = _model_blocks(cache)
     blocks === nothing && return present
     requested = Tuple(Symbol(b) for b in blocks)
     for b in requested
@@ -334,10 +413,12 @@ function _score_blocks(sm::GaussianStateModel, blocks)
             ArgumentError("unknown block :$b; the blocks are $(join(_SCORE_BLOCKS, ", "))"),
         )
         b in present && continue
+        b === :R && allow_noise && continue
         reason = Dict(
             :B => "it has no dynamics inputs",
             :x0 => "its initial mean is B0 ux0",
             :B0 => "B0 has no columns",
+            :R => "the cache was built without it (information_cache(...; noise=true))",
         )[b]
         throw(ArgumentError("the model has no block :$b: $reason"))
     end
@@ -361,9 +442,13 @@ gradient with respect to that array as stored, in its own shape:
 - `x0` (when `B0` has no columns) or `B0`: `P0⁻¹ Σ_n (x̄_1 − μ_1)` and
   `P0⁻¹ Σ_n (x̄_1 − μ_1) ux0_n'`, with `μ_1 = x0` or `B0 ux0_n`;
 - `P0`: `½ (P0⁻¹ S0 P0⁻¹ − n P0⁻¹)`, `S0` the expected scatter of the first
-  states about `μ_1` and `n` the number of trials.
+  states about `μ_1` and `n` the number of trials;
+- `R` (for a cache built with `noise=true`, or when named):
+  `½ (R⁻¹ S_e R⁻¹ − N R⁻¹)`, `S_e` the expected scatter of the observations'
+  residuals and `N` their number, on the entries `R` may have (its diagonal
+  with `R_diagonal`, its blocks with `R_blocks`).
 
-The `Q` and `P0` blocks are symmetric matrices `G` with `dℓ = tr(G dQ)` for
+The `Q`, `P0` and `R` blocks are symmetric matrices `G` with `dℓ = tr(G dQ)` for
 every symmetric change `dQ`: entry `(i, j)` and `(j, i)` together give the
 derivative along a change of both, so for the free entries of a symmetric
 parameterisation an off-diagonal derivative is `2 G_ij`. They are differences
@@ -378,23 +463,24 @@ lacks is an error). With `per_trial=true` the result is `(; total, trials)`,
 function marginal_score(
     cache::MarginalCache{T}; blocks=nothing, per_trial::Bool=false
 ) where {T<:Real}
-    sm = cache.lds.state_model
-    names = _score_blocks(sm, blocks)
+    sm, om = cache.lds.state_model, cache.lds.obs_model
+    names = _score_blocks(cache, blocks; allow_noise=true)
+    noise = :R in names
     sums = IdDict{Any,Any}()
     ntrials = length(cache.data.tsteps)
     if !per_trial
         # One running sum: a trial's moments are `(k + 1 + m)²` each, too many
         # to hold for hundreds of trials at a large `k`.
-        total = _trial_moments(cache, 1, sums)
+        total = _trial_moments(cache, 1, sums; noise)
         for n in 2:ntrials
-            total = _add_moments(total, _trial_moments(cache, n, sums))
+            total = _add_moments(total, _trial_moments(cache, n, sums; noise))
         end
-        return _score_from_moments(sm, total, names)
+        return _score_from_moments(sm, total, names, om)
     end
-    moments = [_trial_moments(cache, n, sums) for n in 1:ntrials]
+    moments = [_trial_moments(cache, n, sums; noise) for n in 1:ntrials]
     total = reduce(_add_moments, moments)
-    score = _score_from_moments(sm, total, names)
-    trials = [_score_from_moments(sm, mom, names) for mom in moments]
+    score = _score_from_moments(sm, total, names, om)
+    trials = [_score_from_moments(sm, mom, names, om) for mom in moments]
     return (; total=score, trials)
 end
 
@@ -539,7 +625,10 @@ function _parameter_values(sm::GaussianStateModel{T}) where {T<:Real}
     )
     return NamedTuple{_model_blocks(sm)}(Tuple(values[b] for b in _model_blocks(sm)))
 end
-_parameter_values(cache::MarginalCache) = _parameter_values(cache.lds.state_model)
+function _parameter_values(cache::MarginalCache{T}) where {T<:Real}
+    θ = _parameter_values(cache.lds.state_model)
+    return cache.noise ? merge(θ, (R=Matrix{T}(cache.lds.obs_model.R),)) : θ
+end
 
 # A direction of zeros, shaped as the model's blocks.
 _zero_direction(cache::MarginalCache) = map(zero, _parameter_values(cache))
@@ -571,13 +660,13 @@ function _step_parameters(θ::NamedTuple, v::NamedTuple, α::Real)
         throw(ArgumentError("the direction's blocks are $(keys(v)); need $(keys(θ))"))
     return NamedTuple{keys(θ)}(
         Tuple(
-            b in (:Q, :P0) ? _sym_part(θ[b] .+ α .* v[b]) : θ[b] .+ α .* v[b] for
+            b in _SYMMETRIC_BLOCKS ? _sym_part(θ[b] .+ α .* v[b]) : θ[b] .+ α .* v[b] for
             b in keys(θ)
         ),
     )
 end
 
-# The plug-in model with the state model's blocks set to `θ` (the emission and
+# The plug-in model with the blocks set to `θ` (the rest of the emission and
 # the blocks not in `θ` as they are).
 function _with_parameters(
     lds::LinearDynamicalSystem{T,<:GaussianStateModel{T},<:GaussianObservationModel{T}},
@@ -596,7 +685,7 @@ function _with_parameters(
     )
     emission = GaussianObservationModel(;
         C=copy(om.C),
-        R=copy(om.R),
+        R=Matrix{T}(get_(:R, om.R)),
         d=copy(om.d),
         D=copy(om.D),
         R_diagonal=om.R_diagonal,
@@ -607,7 +696,7 @@ end
 
 # The cache at the parameters `θ`, on the same trials.
 function _recache(cache::MarginalCache, θ::NamedTuple)
-    return _information_cache(_with_parameters(cache.lds, θ), cache.data)
+    return _information_cache(_with_parameters(cache.lds, θ), cache.data; noise=cache.noise)
 end
 
 #= A reference for the observed information along `v`: central differences of
@@ -663,6 +752,7 @@ struct _TangentState{T<:Real}
     buckets::Vector{_TangentBucket{T}}
     moments::_ScoreMoments{T}   # the score's moments, summed over the trials
     mu1::Matrix{T}          # each trial's initial mean, k × ntrials
+    F::Matrix{T}            # R⁻¹ when `R` is a parameter, else empty
 end
 
 # The factorization and selected inverse of the `J` of trials of length `L`.
@@ -723,10 +813,16 @@ function _block_conditioning(sm::GaussianStateModel)
         first(λ) > 0 ? last(λ) / first(λ) : oftype(float(last(λ)), Inf)
     end
 end
+function _block_conditioning(cache::MarginalCache)
+    out = _block_conditioning(cache.lds.state_model)
+    cache.noise || return out
+    λ = eigvals(Symmetric(Matrix(cache.lds.obs_model.R)))
+    return merge(out, (R=first(λ) > 0 ? last(λ) / first(λ) : oftype(float(last(λ)), Inf),))
+end
 
 # A warning for each of the blocks named whose condition number is above the limit.
 function _warn_conditioning(conditioning::NamedTuple, blocks; context::AbstractString)
-    for b in (:Q, :P0)
+    for b in keys(conditioning)
         (b in blocks && conditioning[b] > _CONDITION_LIMIT) || continue
         @warn(
             "$context: $b has condition number $(round(conditioning[b]; sigdigits=3)) " *
@@ -762,7 +858,12 @@ function _build_tangent_state(cache::MarginalCache{T}) where {T<:Real}
     else
         Matrix{T}(sm.B0) * cache.data.ux0
     end
-    return _TangentState{T}(Ω, P0i, E, buckets, moments, mu1)
+    F = if cache.noise
+        _sym_part(inv(cholesky(Symmetric(Matrix{T}(om.R)))))
+    else
+        zeros(T, 0, 0)
+    end
+    return _TangentState{T}(Ω, P0i, E, buckets, moments, mu1, F)
 end
 
 # What a direction does to the canonical form: the blocks of `J̇` and `Ė`, and
@@ -776,10 +877,14 @@ struct _DirectionTerms{T<:Real}
     δb::Vector{T}
     δB::Matrix{T}
     δμ::Union{Vector{T},Matrix{T}}   # δx0, or δB0
+    # with `R` a parameter: d(R⁻¹) = −F δR F, C'Ḟ and C'ḞC (added to every J̇_tt)
+    Ḟ::Matrix{T}
+    CḞ::Matrix{T}
+    obs::Matrix{T}
 end
 
 function _direction_terms(
-    sm::GaussianStateModel{T}, st::_TangentState{T}, v::NamedTuple
+    sm::GaussianStateModel{T}, st::_TangentState{T}, v::NamedTuple, om=nothing
 ) where {T<:Real}
     k, m = size(sm.A, 1), size(sm.B, 2)
     A, Ω, P0i = Matrix{T}(sm.A), st.Ω, st.P0i
@@ -792,12 +897,20 @@ function _direction_terms(
     trans = _sym_part(δA' * Ω * A .+ A' * ΩδA .+ A' * Ω̇ * A)
     Ė = -Ω̇ * A .- ΩδA
     δμ = isempty(sm.B0) ? Vector{T}(v.x0) : Matrix{T}(v.B0)
-    return _DirectionTerms{T}(Ω̇, P0i̇, trans, Ė, δA, δb, δB, δμ)
+    Ḟ, CḞ, obs = zeros(T, 0, 0), zeros(T, k, 0), zeros(T, 0, 0)
+    if haskey(v, :R)
+        C = Matrix{T}(om.C)
+        Ḟ = -st.F * _noise_project(om, Matrix{T}(v.R)) * st.F
+        CḞ = C' * Ḟ
+        obs = _sym_part(CḞ * C)
+    end
+    return _DirectionTerms{T}(Ω̇, P0i̇, trans, Ė, δA, δb, δB, δμ, Ḟ, CḞ, obs)
 end
 
 # J̇_tt of a trial of length L.
 function _jdot!(out::Matrix{T}, d::_DirectionTerms{T}, t::Int, L::Int) where {T<:Real}
     fill!(out, zero(T))
+    isempty(d.obs) || (out .+= d.obs)
     t < L && (out .+= d.trans)
     t > 1 && (out .+= d.Ω̇)
     t == 1 && (out .+= d.P0i̇)
@@ -898,6 +1011,22 @@ function _mean_tangent(
         t > 1 && (Rt .-= d.Ė * view(X, :, :, t - 1))
         t < L && (Rt .-= d.Ė' * view(X, :, :, t + 1))
     end
+    # with `R` a parameter, the observations' residuals `e_t = y_t − d − D v_t −
+    # C x̄_t` of the chunk (p × N × L): `ḣ_t − J̇ᵒᵇˢ x̄_t = C'Ḟ e_t`
+    Ē = zeros(T, 0, 0, 0)
+    if cache.noise
+        C = cache.lds.obs_model.C
+        Ē = zeros(T, size(C, 1), N, L)
+        for (j, n) in enumerate(ns)
+            Ē[:, j, :] .= _trial_observations(cache, n) .- C * view(X, :, j, :)
+        end
+        if !isempty(d.Ḟ)
+            for t in 1:L
+                # `J̇ᵒᵇˢ x̄_t` was taken off with the rest of `J̇_tt` above
+                view(R, :, :, t) .+= d.CḞ * (view(Ē, :, :, t) .+ C * view(X, :, :, t))
+            end
+        end
+    end
     # forward substitution, then back substitution, in place
     for t in 1:(L - 1)
         view(R, :, :, t + 1) .-= view(bk.Lf, :, :, t) * view(R, :, :, t)
@@ -908,7 +1037,7 @@ function _mean_tangent(
             view(bk.Dinv, :, :, t) * view(R, :, :, t) .-
             view(bk.Lf, :, :, t)' * view(R, :, :, t + 1)
     end
-    return R, X, U, μ1, δμ1
+    return R, X, U, μ1, δμ1, Ē
 end
 
 # The trials of a bucket are taken this many at a time, so that the mean
@@ -926,6 +1055,9 @@ function _moment_tangent(
     x, one_, u = 1:k, k + 1, (k + 2):w
     Szz, Sxz, Sxx = zeros(T, w, w), zeros(T, k, w), zeros(T, k, k)
     r1, r1u, S0 = zeros(T, k), zeros(T, k, isempty(sm.B0) ? 0 : q0), zeros(T, k, k)
+    C = cache.lds.obs_model.C
+    # with `R` a parameter: Σ_t V̇_tt and Σ_t ẋ_t e_t', which make `Ṡee`
+    V̇all, Ẋe = zeros(T, k, k), zeros(T, k, cache.noise ? size(C, 1) : 0)
     for bk in st.buckets
         L = size(bk.V, 3)
         nb = T(length(bk.trials))
@@ -934,9 +1066,11 @@ function _moment_tangent(
         Sxx .+= nb .* after
         view(Sxz, :, x) .+= nb .* lag
         S0 .+= nb .* first
+        cache.noise && (V̇all .+= nb .* (after .+ first))
         for start in 1:_TANGENT_CHUNK:length(bk.trials)
             ns = bk.trials[start:min(start + _TANGENT_CHUNK - 1, end)]
-            Ẋ, X, U, μ1, δμ1 = _mean_tangent(cache, bk, st, d, ns)
+            Ẋ, X, U, μ1, δμ1, Ē = _mean_tangent(cache, bk, st, d, ns)
+            cache.noise && (Ẋe .+= reshape(Ẋ, k, :) * reshape(Ē, size(Ē, 1), :)')
             if L > 1
                 Xp = reshape(view(X, :, :, 1:(L - 1)), k, :)
                 Ẋp = reshape(view(Ẋ, :, :, 1:(L - 1)), k, :)
@@ -967,7 +1101,12 @@ function _moment_tangent(
             S0 .+= block .+ block'
         end
     end
-    return _ScoreMoments{T}(Szz, Sxz, Sxx, zero(T), r1, r1u, S0, zero(T))
+    See = zeros(T, 0, 0)
+    if cache.noise
+        CK = C * Ẋe
+        See = _sym_part(C * V̇all * C' .- CK .- CK')
+    end
+    return _ScoreMoments{T}(Szz, Sxz, Sxx, zero(T), r1, r1u, S0, zero(T), See, zero(T))
 end
 
 #= Minus the derivative of the score along the direction: the product rule on
@@ -979,6 +1118,7 @@ function _information_from_tangents(
     ṡ::_ScoreMoments{T},
     d::_DirectionTerms{T},
     blocks,
+    om=nothing,
 ) where {T<:Real}
     k, m = size(sm.A, 1), size(sm.B, 2)
     Ω, P0i = st.Ω, st.P0i
@@ -1003,13 +1143,21 @@ function _information_from_tangents(
             -(d.P0i̇ * s.r1 .+ P0i * ṡ.r1)
         elseif block === :B0
             -(d.P0i̇ * s.r1u .+ P0i * ṡ.r1u)
-        else # :P0
+        elseif block === :P0
             -_sym_part(
                 (
                     d.P0i̇ * s.S0 * P0i .+ P0i * ṡ.S0 * P0i .+ P0i * s.S0 * d.P0i̇ .-
                     s.n .* d.P0i̇
                 ) ./ 2,
             )
+        else # :R
+            F = st.F
+            X = F * ṡ.See * F
+            if !isempty(d.Ḟ)
+                Y = d.Ḟ * s.See * F
+                X = X .+ Y .+ Y' .- s.Nobs .* d.Ḟ
+            end
+            -_noise_project(om, X ./ 2)
         end
         push!(pairs, block => value)
     end
@@ -1037,10 +1185,10 @@ end
 function _information_mul(cache::MarginalCache{T}, v::NamedTuple) where {T<:Real}
     _check_direction(cache, v)
     st = _tangent_state(cache)
-    sm = cache.lds.state_model
-    d = _direction_terms(sm, st, v)
+    sm, om = cache.lds.state_model, cache.lds.obs_model
+    d = _direction_terms(sm, st, v, om)
     ṡ = _moment_tangent(cache, st, d)
-    return _information_from_tangents(sm, st, st.moments, ṡ, d, _model_blocks(sm))
+    return _information_from_tangents(sm, st, st.moments, ṡ, d, _model_blocks(cache), om)
 end
 
 """
@@ -1109,14 +1257,15 @@ function observed_information_mul!(out::NamedTuple, cache::MarginalCache, v::Nam
 end
 
 # The coordinates of the dense information: entrywise blocks column-major,
-# `Q` and `P0` by their lower triangles.
-function _information_coordinates(template::NamedTuple, blocks)
+# `Q`, `P0` and `R` by their lower triangles (`R`'s free entries).
+function _information_coordinates(template::NamedTuple, blocks, om=nothing)
     names = Tuple{Symbol,Vararg{Int}}[]
     for b in blocks
         value = template[b]
-        if b in (:Q, :P0)
+        if b in _SYMMETRIC_BLOCKS
             n = size(value, 1)
             for j in 1:n, i in j:n
+                (b === :R && !_noise_free(om, i, j)) && continue
                 push!(names, (b, i, j))
             end
         elseif value isa AbstractVector
@@ -1143,7 +1292,7 @@ function _coordinate_direction(template::NamedTuple, name)
     else
         i, j = name[2], name[3]
         v[b][i, j] = one(T)
-        b in (:Q, :P0) && (v[b][j, i] = one(T))
+        b in _SYMMETRIC_BLOCKS && (v[b][j, i] = one(T))
     end
     return v
 end
@@ -1153,7 +1302,7 @@ function _coordinate_value(out::NamedTuple, name)
     b = name[1]
     length(name) == 2 && return out[b][name[2]]
     i, j = name[2], name[3]
-    (b in (:Q, :P0) && i != j) && return out[b][i, j] + out[b][j, i]
+    (b in _SYMMETRIC_BLOCKS && i != j) && return out[b][i, j] + out[b][j, i]
     return out[b][i, j]
 end
 
@@ -1181,10 +1330,9 @@ numbers of `Q` and `P0`. A warning is given when a block named has a condition
 number above 1e4, or when `asymmetry` is above 1e-8.
 """
 function observed_information(cache::MarginalCache{T}; blocks=nothing) where {T<:Real}
-    sm = cache.lds.state_model
-    chosen = _score_blocks(sm, blocks)
+    chosen = _score_blocks(cache, blocks)
     template = _parameter_values(cache)
-    names = _information_coordinates(template, chosen)
+    names = _information_coordinates(template, chosen, cache.lds.obs_model)
     n = length(names)
     _tangent_state(cache)
     M = zeros(T, n, n)
@@ -1196,7 +1344,7 @@ function observed_information(cache::MarginalCache{T}; blocks=nothing) where {T<
     end
     scale = norm(M)
     asymmetry = scale > 0 ? norm(M .- M') / scale : zero(T)
-    conditioning = _block_conditioning(sm)
+    conditioning = _block_conditioning(cache)
     _warn_conditioning(conditioning, chosen; context="observed_information")
     asymmetry > 1e-8 && @warn(
         "observed_information: the products' relative asymmetry is " *

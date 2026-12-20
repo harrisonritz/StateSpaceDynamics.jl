@@ -254,9 +254,39 @@ natural   r = I θ̃ + a
   0.02 to 0.06 of a standard error). The split-half calibration sees it
   (`κ` about 1 at 40 iterations, 1.9 to 2.8 at 480) and brings `τ` back
   towards the truth, but cannot repair the subject estimates (0.042 to
-  0.045). Options: profile `R` (at least its block on the emission's
-  columns) in the summary, which needs the emission-direction derivatives of
-  S7; or hold `R` at a value regularised across subjects. Open, for the user.
+  0.045). **Decided (the user, 2026-12-20): profile `R`.** Built the same
+  day: `information_cache(...; noise=true)` makes `R` a block of the score
+  and of the Hessian-vector product (its free entries under `R_diagonal` and
+  `R_blocks`; tested against ForwardDiff), and `mean_summary` profiles it by
+  default. What was found on the way:
+  - Under a flat prior the objective often has no mode in `R`: as in factor
+    analysis the likelihood gives all of a direction's variance to the
+    states, and `R` goes singular (every small test case tried). `R`
+    therefore has a prior of `noise_strength` pseudo-observations per
+    observation with scatter `noise_centre` (default 1 %, centred at the
+    cache's `R`); 1 % kept `R` interior in every case.
+  - With the same inputs, the summaries of a 40-iteration and a 480-iteration
+    fit agree to 1e-11: the summary no longer inherits the fit's `R̂`.
+  - `rounds_noise.jl` (3 seeds): between 40 and 480 fit iterations `γ` moves
+    by 0.7 to 1.4 standard errors with `R` held, 0.2 to 1.0 profiled under the
+    default prior, and 0.1 to 0.2 with the prior centred at the true `R` at
+    10 %. The dependence left under the default comes through the prior's
+    centre, `P0` and the prior weights `U`, `V`, which still differ between
+    the fits.
+  - Profiling is honest, not more accurate: the information falls by about a
+    third, and the subjects' own estimates get noisier, because the split is
+    weakly identified. The group's posterior means are further from the truth
+    than with `R` held at a short fit's value (0.041 to 0.045 against 0.032 to
+    0.034), and about as far as with a long fit's. A noise covariance known
+    from elsewhere restores it (0.033 to 0.037 at 10 %). So the caller should
+    give a measured noise covariance as `noise_centre` (the identity for
+    whitened data) with a strength that reflects how well it is known.
+  - In `rounds_small.jl` the second pool now moves `γ` by 0.12 of a standard
+    error (0.49 before). The best subject estimates there are the refits'
+    posterior means (0.035), better than the group solver's own (0.042): a
+    subject's estimate should be read from its refit.
+  - Cost: about twice the Hessian products per summary (about 210 against
+    120 at `k = 4`), and a `p × p` block per product.
 - **Output** (`MeanSummary`): `θ̃`, `r`, `I`, `a`, the coefficient names,
   the descriptive eigenvalues of `Â*`, the value of the profiled Laplace
   objective at the polished point (plug-in NLL, `log N(vec Â*; Fθ̃, Σ_E)` and
@@ -662,6 +692,10 @@ developed together on one core (the user's choice). Two tracks share S4:
   in place, or several on threads), `observed_information` (dense, with its
   asymmetry and the condition numbers of `Q` and `P0`); tests in
   `test/LinearDynamicalSystems/ObservedInformation.jl`; `bench_information.jl`.)
+- [x] S7a. The emission's noise covariance as a parameter (2026-12-20):
+  `information_cache(...; noise=true)`, the `R` block of `marginal_score`,
+  `observed_information_mul` and `observed_information`, and `mean_summary`'s
+  profiling of `R` under its prior (§3).
 - [~] S3. `mean_design`, `mean_summary` (polish, block PCG, the objective
   value and `laplace_objective`); V2; V3; V4. (2026-12-20: built and tested;
   V3 done, V2 and V4 in part (§7). `Q` is held when `k` exceeds the
@@ -773,3 +807,6 @@ existing dynameg fit holds or means, dynameg bumps `CONSTRAINED_VERSION`.
   moved `R̂`, which the summaries hold; a summary's centre and prior weights
   matter little. Holding a subject's fitted `R` makes the pool depend on how
   long the fits ran (§3). Profiling `R` is recommended; not yet decided.
+- 2026-12-20: the user chose to profile `R`. Built with a weak prior on `R`,
+  which profiling needs to be well posed (§3). Open: the default strength and
+  centre for real data; whether `Q` wants the same when it is profiled.

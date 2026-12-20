@@ -1,0 +1,49 @@
+# rounds_noise.jl, 2026-12-20, seeds 1 to 3 (24 subjects, 20 trials)
+seed 1: 24 subjects, 20 trials × 50 bins; truth tau [0.05, 0.08]
+  40 iterations
+    held           tau [0.041, 0.069]  error of the posterior means 0.0340  rms z of γ 1.59  mean information trace   4865  products  117
+    profiled       tau [0.042, 0.064]  error of the posterior means 0.0423  rms z of γ 1.29  mean information trace   3325  products  220
+    known 1 %      tau [0.039, 0.063]  error of the posterior means 0.0418  rms z of γ 1.35  mean information trace   3356  products  214
+    known 10 %     tau [0.041, 0.069]  error of the posterior means 0.0325  rms z of γ 1.11  mean information trace   3896  products  176
+  480 iterations
+    held           tau [0.059, 0.081]  error of the posterior means 0.0497  rms z of γ 1.17  mean information trace   5191  products  129
+    profiled       tau [0.057, 0.075]  error of the posterior means 0.0466  rms z of γ 1.08  mean information trace   3701  products  222
+    known 1 %      tau [0.05, 0.071]   error of the posterior means 0.0411  rms z of γ 1.08  mean information trace   3679  products  214
+    known 10 %     tau [0.044, 0.07]   error of the posterior means 0.0334  rms z of γ 1.08  mean information trace   4050  products  187
+  between 40 and 480 iterations:
+    held           γ moves by 0.74 se, tau by a factor [1.44, 1.17], the posterior means by RMSE 0.0290
+    profiled       γ moves by 0.98 se, tau by a factor [1.36, 1.18], the posterior means by RMSE 0.0299
+    known 1 %      γ moves by 0.75 se, tau by a factor [1.27, 1.13], the posterior means by RMSE 0.0239
+    known 10 %     γ moves by 0.12 se, tau by a factor [1.06, 1.03], the posterior means by RMSE 0.0046
+seed 2: 24 subjects, 20 trials × 50 bins; truth tau [0.05, 0.08]
+  40 iterations
+    held           tau [0.061, 0.06]   error of the posterior means 0.0321  rms z of γ 1.19  mean information trace   4847  products  112
+    profiled       tau [0.068, 0.061]  error of the posterior means 0.0408  rms z of γ 1.22  mean information trace   3223  products  198
+    known 1 %      tau [0.066, 0.061]  error of the posterior means 0.0406  rms z of γ 1.30  mean information trace   3262  products  197
+    known 10 %     tau [0.062, 0.062]  error of the posterior means 0.0336  rms z of γ 1.14  mean information trace   3818  products  170
+  480 iterations
+    held           tau [0.076, 0.065]  error of the posterior means 0.0399  rms z of γ 1.15  mean information trace   5063  products  128
+    profiled       tau [0.074, 0.064]  error of the posterior means 0.0429  rms z of γ 1.23  mean information trace   3497  products  212
+    known 1 %      tau [0.068, 0.062]  error of the posterior means 0.0410  rms z of γ 1.29  mean information trace   3514  products  205
+    known 10 %     tau [0.064, 0.062]  error of the posterior means 0.0348  rms z of γ 1.20  mean information trace   3969  products  177
+  between 40 and 480 iterations:
+    held           γ moves by 1.01 se, tau by a factor [1.24, 1.09], the posterior means by RMSE 0.0198
+    profiled       γ moves by 0.28 se, tau by a factor [1.1, 1.04], the posterior means by RMSE 0.0090
+    known 1 %      γ moves by 0.13 se, tau by a factor [1.03, 1.01], the posterior means by RMSE 0.0046
+    known 10 %     γ moves by 0.16 se, tau by a factor [1.03, 1.0], the posterior means by RMSE 0.0036
+seed 3: 24 subjects, 20 trials × 50 bins; truth tau [0.05, 0.08]
+  40 iterations
+    held           tau [0.062, 0.071]  error of the posterior means 0.0344  rms z of γ 0.44  mean information trace   5116  products  119
+    profiled       tau [0.059, 0.076]  error of the posterior means 0.0453  rms z of γ 1.28  mean information trace   3536  products  209
+    known 1 %      tau [0.058, 0.075]  error of the posterior means 0.0454  rms z of γ 1.44  mean information trace   3569  products  206
+    known 10 %     tau [0.061, 0.071]  error of the posterior means 0.0372  rms z of γ 1.22  mean information trace   4090  products  175
+  480 iterations
+    held           tau [0.067, 0.084]  error of the posterior means 0.0487  rms z of γ 0.92  mean information trace   5382  products  139
+    profiled       tau [0.063, 0.082]  error of the posterior means 0.0497  rms z of γ 1.25  mean information trace   3886  products  220
+    known 1 %      tau [0.06, 0.078]   error of the posterior means 0.0467  rms z of γ 1.41  mean information trace   3893  products  217
+    known 10 %     tau [0.062, 0.072]  error of the posterior means 0.0382  rms z of γ 1.27  mean information trace   4297  products  191
+  between 40 and 480 iterations:
+    held           γ moves by 1.38 se, tau by a factor [1.1, 1.18], the posterior means by RMSE 0.0269
+    profiled       γ moves by 0.17 se, tau by a factor [1.07, 1.08], the posterior means by RMSE 0.0148
+    known 1 %      γ moves by 0.13 se, tau by a factor [1.04, 1.04], the posterior means by RMSE 0.0092
+    known 10 %     γ moves by 0.16 se, tau by a factor [1.02, 1.02], the posterior means by RMSE 0.0045

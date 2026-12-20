@@ -90,20 +90,30 @@ struct _MeanPrior{T<:Real}
     Vi::Matrix{T}
     M::Matrix{T}
     held::Vector{Symbol}
+    # a prior on a profiled `R`: `noise_count` pseudo-observations whose
+    # residual scatter is `noise_centre` (empty and 0: none)
+    noise_centre::Matrix{T}
+    noise_count::T
 end
 
 # The blocks that may be held: `b` and `B` are always profiled (they enter the
 # closed-form update of `A`).
-const _HOLDABLE = (:Q, :x0, :B0, :P0)
-const _NUISANCE = (:b, :B, :Q, :x0, :B0, :P0)
+const _HOLDABLE = (:Q, :x0, :B0, :P0, :R)
+const _NUISANCE = (:b, :B, :Q, :x0, :B0, :P0, :R)
 #= The default: every block but `P0`. With a flat prior `P0`'s maximiser needs
 more trials than its `k(k + 1)/2` free entries, which no realistic fit has
 (560 trials against 2080 entries at `k = 64`). The prototype never held `P0`
 alone: holding the initial state's mean and covariance together, with `B` and
 `Q` held, changed the information's eigenvalues by 4 to 14 % at most; with `B`
 and `Q` profiled, profiling the initial state too about doubled the largest
-change at SNR 0.7 (prototype/README.md). =#
-const _DEFAULT_NUISANCE = (:b, :B, :Q, :x0, :B0)
+change at SNR 0.7 (prototype/README.md).
+
+The emission's noise covariance `R` is profiled: its part on the emission's
+columns trades off with `Q` and with `A` (the same variance is state noise
+carried by the dynamics, or white noise), a fit's `R̂` creeps along that
+trade-off for thousands of EM iterations, and a summary that holds it inherits
+where the fit stopped (docs/dev/group-priors/rounds_expansion.jl). =#
+const _DEFAULT_NUISANCE = (:b, :B, :Q, :x0, :B0, :R)
 
 #= The emission's numerical rank. Below the number of latents some latents are
 unseen, and under a flat prior on `Q` the objective has no mode: the polish
@@ -151,6 +161,8 @@ function _MeanPrior(
     V::AbstractMatrix,
     θ::AbstractVector;
     nuisance=_DEFAULT_NUISANCE,
+    noise_centre=nothing,
+    noise_count::Real=0,
 )
     T = promote_type(eltype(F), eltype(U), eltype(V), eltype(θ))
     k = size(U, 1)
@@ -164,7 +176,45 @@ function _MeanPrior(
     Fm = Matrix{T}(F)
     Ui, Vi = _symmetric_inverse(Matrix{T}(U)), _symmetric_inverse(Matrix{T}(V))
     M = reshape(Fm * Vector{T}(θ), k, k)
-    return _MeanPrior{T}(Fm, Ui, Vi, M, _held_blocks(nuisance))
+    held = _held_blocks(nuisance)
+    noise_count >= 0 || throw(ArgumentError("the noise prior's count must be nonnegative"))
+    if :R in held || noise_count == 0 || noise_centre === nothing
+        return _MeanPrior{T}(Fm, Ui, Vi, M, held, zeros(T, 0, 0), zero(T))
+    end
+    centre = _sym_part(Matrix{T}(noise_centre))
+    isposdef(Symmetric(centre)) ||
+        throw(ArgumentError("the noise prior's centre must be positive definite"))
+    return _MeanPrior{T}(Fm, Ui, Vi, M, held, centre, T(noise_count))
+end
+
+#= The prior on a profiled `R`: `ν` pseudo-observations whose residual scatter
+is `R₀`, `g(R) = ν/2 (log|R| + tr(R⁻¹R₀))`, least at `R = R₀`. Without it the
+objective may have no mode in `R`: as in factor analysis, the likelihood can
+prefer a singular `R` (all of a direction's variance given to the states). =#
+_has_noise_prior(p::_MeanPrior) = p.noise_count > 0
+
+function _noise_penalty(cache::MarginalCache{T}, p::_MeanPrior{T}) where {T<:Real}
+    (_has_noise_prior(p) && cache.noise) || return zero(T)
+    F = cholesky(Symmetric(Matrix{T}(cache.lds.obs_model.R)))
+    return p.noise_count / 2 * (logdet(F) + tr(F \ p.noise_centre))
+end
+
+# Its gradient in `R`, `ν/2 (R⁻¹ − R⁻¹R₀R⁻¹)`.
+function _noise_penalty_gradient(cache::MarginalCache{T}, p::_MeanPrior{T}) where {T<:Real}
+    om = cache.lds.obs_model
+    Ri = _symmetric_inverse(Matrix{T}(om.R))
+    return _noise_project(om, (p.noise_count / 2) .* (Ri .- Ri * p.noise_centre * Ri))
+end
+
+# Its Hessian along `δR`.
+function _noise_penalty_hessian(
+    cache::MarginalCache{T}, p::_MeanPrior{T}, δR::AbstractMatrix
+) where {T<:Real}
+    om = cache.lds.obs_model
+    Ri = _symmetric_inverse(Matrix{T}(om.R))
+    Ḟ = -Ri * _noise_project(om, Matrix{T}(δR)) * Ri
+    X = Ḟ * p.noise_centre * Ri
+    return _noise_project(om, (p.noise_count / 2) .* (Ḟ .- X .- X'))
 end
 
 # A direction with the held blocks zeroed.
@@ -178,14 +228,18 @@ _apply_Π(p::_MeanPrior, X::AbstractMatrix) = p.Ui * X * p.Vi
 # `f = NLL + ½ ⟨A − M, Π(A − M)⟩`, constants dropped.
 function _mean_objective(cache::MarginalCache, p::_MeanPrior)
     D = cache.lds.state_model.A .- p.M
-    return marginal_nll(cache) + dot(D, _apply_Π(p, D)) / 2
+    return marginal_nll(cache) + dot(D, _apply_Π(p, D)) / 2 + _noise_penalty(cache, p)
 end
 
 # ∇f: minus the score, plus `Π(A − M)` on `A`.
 function _mean_gradient(cache::MarginalCache, p::_MeanPrior)
     score = marginal_score(cache)
     g = map(x -> -x, score)
-    return _mask(p, merge(g, (A=g.A .+ _apply_Π(p, cache.lds.state_model.A .- p.M),)))
+    g = merge(g, (A=g.A .+ _apply_Π(p, cache.lds.state_model.A .- p.M),))
+    if _has_noise_prior(p) && haskey(g, :R)
+        g = merge(g, (R=g.R .+ _noise_penalty_gradient(cache, p),))
+    end
+    return _mask(p, g)
 end
 
 #= The Hessian of `f` along each direction: the observed information plus `Π` on
@@ -194,9 +248,12 @@ on Julia's threads. =#
 function _mean_hessian_mul(cache::MarginalCache, p::_MeanPrior, directions::AbstractVector)
     # The exact operator (the tangent smoother), one task per direction.
     out = observed_information_mul(cache, collect(directions))
-    return [
-        _mask(p, merge(h, (A=h.A .+ _apply_Π(p, v.A),))) for (h, v) in zip(out, directions)
-    ]
+    noise = _has_noise_prior(p) && cache.noise
+    return map(zip(out, directions)) do (h, v)
+        h = merge(h, (A=h.A .+ _apply_Π(p, v.A),))
+        noise && (h = merge(h, (R=h.R .+ _noise_penalty_hessian(cache, p, v.R),)))
+        return _mask(p, h)
+    end
 end
 
 # ----------------------------------------------------------------------------
@@ -228,6 +285,12 @@ struct _CompletePrecision{T<:Real}
     Su0_pinv::Matrix{T}
     Ui::Matrix{T}
     Vi::Matrix{T}
+    # with `R` a parameter: `R`, `R⁻¹`, the observations' count and the
+    # emission (for `R`'s structure); empty and `nothing` otherwise
+    R::Matrix{T}
+    Ri::Matrix{T}
+    Nobs::T
+    emission::Union{Nothing,GaussianObservationModel{T}}
 end
 
 # The moments the score is linear in, summed over the trials.
@@ -279,6 +342,12 @@ function _complete_precision(
     gv = eigen(Symmetric(p.Vi), Symmetric(Sxx_c))
     u0 = cache.data.ux0
     Su0 = size(u0, 1) == 0 ? zeros(T, 0, 0) : _sym_part(u0 * u0')
+    R, Ri, emission = zeros(T, 0, 0), zeros(T, 0, 0), nothing
+    if cache.noise
+        emission = cache.lds.obs_model
+        R = _sym_part(Matrix{T}(emission.R))
+        Ri = _symmetric_inverse(R)
+    end
     return _CompletePrecision{T}(
         k,
         Q,
@@ -299,6 +368,10 @@ function _complete_precision(
         size(Su0, 1) == 0 ? Su0 : pinv(Su0),
         p.Ui,
         p.Vi,
+        R,
+        Ri,
+        s.Nobs + p.noise_count,
+        emission,
     )
 end
 
@@ -325,7 +398,10 @@ function _precision_apply(P::_CompletePrecision{T}, v::NamedTuple) where {T<:Rea
     out = merge(out, (Q=_sym_part((P.N / 2) .* (P.Ω * v.Q * P.Ω)),))
     haskey(v, :x0) && (out = merge(out, (x0=P.n .* (P.P0i * v.x0),)))
     haskey(v, :B0) && (out = merge(out, (B0=P.P0i * v.B0 * P.Su0,)))
-    return merge(out, (P0=_sym_part((P.n / 2) .* (P.P0i * v.P0 * P.P0i)),))
+    out = merge(out, (P0=_sym_part((P.n / 2) .* (P.P0i * v.P0 * P.P0i)),))
+    haskey(v, :R) || return out
+    δR = _noise_project(P.emission, v.R)
+    return merge(out, (R=_noise_project(P.emission, (P.Nobs / 2) .* (P.Ri * δR * P.Ri)),))
 end
 
 _srr_solve(P::_CompletePrecision, X) = P.Srr_F === nothing ? X * P.Srr_pinv : X / P.Srr_F
@@ -344,7 +420,11 @@ function _precondition(P::_CompletePrecision{T}, g::NamedTuple) where {T<:Real}
     out = merge(out, (Q=_sym_part((2 / P.N) .* (P.Q * g.Q * P.Q)),))
     haskey(g, :x0) && (out = merge(out, (x0=(P.P0 * g.x0) ./ P.n,)))
     haskey(g, :B0) && (out = merge(out, (B0=P.P0 * g.B0 * P.Su0_pinv,)))
-    return merge(out, (P0=_sym_part((2 / P.n) .* (P.P0 * g.P0 * P.P0)),))
+    out = merge(out, (P0=_sym_part((2 / P.n) .* (P.P0 * g.P0 * P.P0)),))
+    haskey(g, :R) || return out
+    # exact for a full or block `R`; for a diagonal one, the diagonal of it
+    gR = _noise_project(P.emission, g.R)
+    return merge(out, (R=_noise_project(P.emission, (2 / P.Nobs) .* (P.R * gR * P.R)),))
 end
 
 # ----------------------------------------------------------------------------
@@ -359,7 +439,7 @@ _scale(α::Real, x::NamedTuple) = map(a -> α .* a, x)
 # Q and P0 positive definite, the other blocks finite.
 function _admissible(θ::NamedTuple)
     all(x -> all(isfinite, x), values(θ)) || return false
-    for b in (:Q, :P0)
+    for b in _SYMMETRIC_BLOCKS
         haskey(θ, b) || continue
         isposdef(Symmetric(θ[b])) || return false
     end
@@ -460,6 +540,15 @@ function _mean_em_step(cache::MarginalCache{T}, p::_MeanPrior{T}) where {T<:Real
         S0 = moved ? s.S0 .- shift * s.r1u' : s.S0
         next = merge(next, (B0=moved ? θ.B0 .+ shift : θ.B0, P0=_sym_part(S0 ./ s.n)))
     end
+    if haskey(θ, :R)
+        # the residuals' expected scatter at the emission as it is
+        See, Nobs = s.See, s.Nobs
+        if _has_noise_prior(p)
+            See = See .+ p.noise_count .* p.noise_centre
+            Nobs += p.noise_count
+        end
+        next = merge(next, (R=_noise_project(cache.lds.obs_model, See ./ Nobs),))
+    end
     # held blocks keep their values
     return NamedTuple{keys(next)}(Tuple(b in p.held ? θ[b] : next[b] for b in keys(next)))
 end
@@ -473,7 +562,7 @@ the start of the polish. =#
 function _profiled_covariances(p::_MeanPrior, θ::NamedTuple)
     return [
         (b, eigmin(Symmetric(Matrix(θ[b])))) for
-        b in (:Q, :P0) if haskey(θ, b) && !(b in p.held)
+        b in _SYMMETRIC_BLOCKS if haskey(θ, b) && !(b in p.held)
     ]
 end
 
@@ -797,8 +886,9 @@ function Base.show(io::IO, ms::MeanSummary)
 end
 
 """
-    mean_summary(cache, F, U, V; centre, nuisance=nothing, polish=50, em=10,
-                 gtol=1e-6, rtol=1e-6, maxiter=200, names=nothing) -> MeanSummary
+    mean_summary(cache, F, U, V; centre, nuisance=nothing, noise_strength=0.01,
+                 noise_centre=nothing, polish=50, em=10, gtol=1e-6, rtol=1e-6,
+                 maxiter=200, names=nothing) -> MeanSummary
     mean_summary(lds, y; ux0=nothing, ux=nothing, uy=nothing, centre=nothing,
                  kwargs...) -> MeanSummary
 
@@ -807,8 +897,9 @@ matrix's mean `vec(E[A]) = F θ`, for a group model
 (docs/dev/group-priors/PLAN.md §3). The summary is the quadratic surrogate of
 the Laplace approximation of `θ`'s likelihood at `centre` (`θ̃`): `A`'s
 deviation from its mean, `vec A − Fθ ~ N(0, V ⊗ U)`, integrated, and the
-other blocks `ψ` of the state model (`b`, `B`, `Q`, `x0` or `B0`, `P0`; flat
-priors) profiled out:
+other blocks `ψ` (the state model's `b`, `B`, `Q`, `x0` or `B0`, `P0` under
+flat priors, and the emission's noise covariance `R` under a weak one)
+profiled out:
 
 1. the polish, from the cache's point to the mode `(Â*, ψ*)` of
    `f = −log p(y | A, ψ) + ½ (vec A − Fθ̃)'Π(vec A − Fθ̃)`, `Π = V⁻¹ ⊗ U⁻¹`:
@@ -828,11 +919,11 @@ priors) profiled out:
 3. `I` projected onto the positive semidefinite cone, `a` without its
    components on the eigenvectors removed, and `natural = I θ̃ + a`.
 
-`nuisance` names the blocks of `ψ` that are profiled; `Q`, `x0`/`B0` and
-`P0` may be left out of it, and are then held at the cache's values (the
+`nuisance` names the blocks of `ψ` that are profiled; `Q`, `x0`/`B0`, `P0`
+and `R` may be left out of it, and are then held at the cache's values (the
 summary is conditional on them; `b` and `B` are always profiled;
 `diagnostics.held` lists the blocks held). The default (`nothing`) profiles
-`b`, `B`, `Q` and `x0`/`B0`, and holds:
+`b`, `B`, `Q`, `x0`/`B0` and `R`, and holds:
 - `P0`: with fewer trials than its `k(k + 1)/2` free entries, its maximiser
   under the flat prior is singular, which makes the polish and the solves
   ill-conditioned, and realistic fits have far fewer trials than that. Name
@@ -842,6 +933,22 @@ summary is conditional on them; `b` and `B` are always profiled;
   latents are then unseen, and under a flat prior the objective has no mode in
   `Q`, whose part on them the polish would drive to zero. Naming `:Q` for such
   an emission is an error.
+
+**The noise covariance.** The variance along the emission's columns is state
+noise carried by the dynamics or white observation noise, and only timing
+tells them apart: `R` there trades off with `Q` and with `A`, a fit's `R̂`
+creeps along that trade-off for thousands of EM iterations, and a summary that
+holds `R̂` inherits where the fit stopped. Profiled, `R` goes to its own
+optimum for the summary's objective, whatever the fit's value. Under a flat
+prior that optimum may be singular (as in factor analysis, the likelihood can
+give all of a direction's variance to the states), so `R` has a prior of
+`noise_strength` pseudo-observations per observation whose residual scatter
+is `noise_centre`, `ν/2 (log|R| + tr(R⁻¹R₀))`, least at `R₀`. The centre is by
+default the cache's `R`; give a noise covariance measured apart from the fit
+(an empty-room recording; the identity for data whitened by it) with a
+strength that reflects how well it is known, which makes the summary
+independent of the fit's `R̂` altogether. `noise_strength = 0` is the flat
+prior. `R` keeps its structure (`R_diagonal`, `R_blocks`).
 
 Check `diagnostics.converged` before using a summary; a warning is given when
 it is false. An emission of full rank that barely sees a latent (a column the
@@ -853,7 +960,7 @@ number above 1e4 at the polished point, where the information loses accuracy
 (see [`observed_information_mul`](@ref)).
 
 The likelihood is the plug-in one of the cache ([`information_cache`](@ref)):
-conditional on the emission (`Ĥ`, `R`, `d`, `D`) and on `U` and `V`. The
+conditional on the rest of the emission (`Ĥ`, `d`, `D`) and on `U` and `V`. The
 surrogate leaves out the dependence of the Laplace approximation's
 log-determinant on `θ`. It holds no prior on `θ`.
 
@@ -872,6 +979,8 @@ function mean_summary(
     V::AbstractMatrix;
     centre::AbstractVector,
     nuisance=nothing,
+    noise_strength::Real=_NOISE_STRENGTH,
+    noise_centre=nothing,
     polish::Int=50,
     em::Int=10,
     gtol::Real=1e-6,
@@ -883,10 +992,19 @@ function mean_summary(
     size(U) == (k, k) ||
         throw(DimensionMismatch("U and V must be $k × $k (the latents); got $(size(U))"))
     polish >= 0 || throw(ArgumentError("polish must be nonnegative"))
-    p = _MeanPrior(F, U, V, centre; nuisance=_resolve_nuisance(cache, nuisance))
+    p = _MeanPrior(
+        F,
+        U,
+        V,
+        centre;
+        nuisance=_resolve_nuisance(cache, nuisance),
+        _noise_prior(cache, noise_strength, noise_centre)...,
+    )
     d = size(F, 2)
     names_ = names === nothing ? ["theta$(i)" for i in 1:d] : String.(collect(names))
     length(names_) == d || throw(DimensionMismatch("need $d names; got $(length(names_))"))
+    # `R` is a parameter of the cache exactly when it is profiled
+    cache = _with_noise(cache, !(:R in p.held))
     cache, trace, run = _mean_polish(cache, p; steps=polish, em, gtol=T(gtol))
     Ahat = Matrix{T}(cache.lds.state_model.A)
     P = _complete_precision(cache, p)
@@ -900,8 +1018,8 @@ function mean_summary(
     score = ΠFm' * vec(Ahat .- p.M)
     θ = Vector{T}(centre)
     I_psd, a_psd, negative = _psd_project(information, score)
-    conditioning = _block_conditioning(cache.lds.state_model)
-    profiled = [b for b in (:Q, :P0) if !(b in p.held)]
+    conditioning = _block_conditioning(cache)
+    profiled = [b for b in _SYMMETRIC_BLOCKS if !(b in p.held)]
     _warn_conditioning(conditioning, profiled; context="mean_summary")
     reasons = _unconverged_reasons(run.status, residuals, breakdown, rtol)
     converged = isempty(reasons) && run.status in (:converged, :floor)
@@ -909,7 +1027,7 @@ function mean_summary(
     diagnostics = (;
         converged,
         status=run.status,
-        held=[b for b in p.held if haskey(zero_, b)],
+        held=[b for b in p.held if haskey(zero_, b) || b === :R],
         polish=trace,
         cg_iterations=iters,
         cg_residuals=residuals,
@@ -918,6 +1036,7 @@ function mean_summary(
         conditioning,
         negative,
         information_diagonal=diag(information),
+        noise_count=p.noise_count,
     )
     return MeanSummary{T}(
         names_,
@@ -931,6 +1050,18 @@ function mean_summary(
         Vector{Complex{T}}(eigvals(Ahat)),
         diagnostics,
     )
+end
+
+#= The summary's prior on a profiled `R`: `strength` pseudo-observations per
+observation, their scatter `centre` (default: the cache's `R`). =#
+const _NOISE_STRENGTH = 0.01
+function _noise_prior(cache::MarginalCache{T}, strength::Real, centre) where {T<:Real}
+    strength >= 0 || throw(ArgumentError("noise_strength must be nonnegative"))
+    R0 = centre === nothing ? Matrix{T}(cache.lds.obs_model.R) : Matrix{T}(centre)
+    size(R0) == size(cache.lds.obs_model.R) ||
+        throw(DimensionMismatch("noise_centre must have the size of R"))
+    count = T(strength) * sum(cache.data.tsteps)
+    return (; noise_centre=_noise_project(cache.lds.obs_model, R0), noise_count=count)
 end
 
 # The A prior of a fitted state model, checked.
@@ -994,11 +1125,21 @@ function laplace_objective(
     V::AbstractMatrix,
     θ::AbstractVector;
     nuisance=nothing,
+    noise_strength::Real=_NOISE_STRENGTH,
+    noise_centre=nothing,
     polish::Int=50,
     em::Int=10,
     gtol::Real=1e-6,
 ) where {T<:Real}
-    p = _MeanPrior(F, U, V, θ; nuisance=_resolve_nuisance(cache, nuisance))
+    p = _MeanPrior(
+        F,
+        U,
+        V,
+        θ;
+        nuisance=_resolve_nuisance(cache, nuisance),
+        _noise_prior(cache, noise_strength, noise_centre)...,
+    )
+    cache = _with_noise(cache, !(:R in p.held))
     cache, _, run = _mean_polish(cache, p; steps=polish, em, gtol=T(gtol))
     if !(run.status in (:converged, :floor))
         reasons = _unconverged_reasons(run.status, T[], Bool[], zero(T))

@@ -1,31 +1,33 @@
+┌ Warning: mean_summary did not converge: a profiled Q or P0 is heading for singularity, so the objective has no mode inside the cone (a latent the emission barely sees, under flat priors): hold it by leaving it out of `nuisance`
+└ @ StateSpaceDynamics /home/user/StateSpaceDynamics.jl/src/stats/mean_information.jl:1026
 24 subjects, 20 trials × 50 bins, k = 4; spectral radius 0.58–1.04
 round 0 summaries converged: 24 of 24
-round 0: 7 iterations, converged true
-  m         truth  0.550  estimate  0.532  se 0.011  z -1.74
-  within1   truth  0.100  estimate  0.119  se 0.017  z  1.11
-  within2   truth -0.100  estimate -0.067  se 0.016  z  2.00
-  to2from1  truth  0.150  estimate  0.129  se 0.015  z -1.37
-  to1from2  truth  0.000  estimate  0.025  se 0.016  z  1.60
-  tau m     truth 0.050  estimate 0.041  (ML 0.040)  95 % [0.025, 0.065]
-  tau beta  truth 0.080  estimate 0.069  (ML 0.067)  95 % [0.054, 0.087]
-  share from the group, mean over subjects: m 0.34, beta 0.22; E[λ] 0.51–1.50
-round 1 summaries converged: 24 of 24 (all pooled)
-round 1: 7 iterations, converged true
-  m         truth  0.550  estimate  0.536  se 0.010  z -1.40
-  within1   truth  0.100  estimate  0.125  se 0.016  z  1.55
-  within2   truth -0.100  estimate -0.075  se 0.016  z  1.57
-  to2from1  truth  0.150  estimate  0.132  se 0.015  z -1.21
-  to1from2  truth  0.000  estimate  0.025  se 0.015  z  1.69
-  tau m     truth 0.050  estimate 0.038  (ML 0.037)  95 % [0.022, 0.062]
-  tau beta  truth 0.080  estimate 0.065  (ML 0.063)  95 % [0.050, 0.083]
-  share from the group, mean over subjects: m 0.38, beta 0.25; E[λ] 0.52–1.47
+round 0: 8 iterations, converged true
+  m         truth  0.550  estimate  0.557  se 0.013  z  0.59
+  within1   truth  0.100  estimate  0.128  se 0.019  z  1.51
+  within2   truth -0.100  estimate -0.073  se 0.018  z  1.50
+  to2from1  truth  0.150  estimate  0.130  se 0.015  z -1.35
+  to1from2  truth  0.000  estimate  0.020  se 0.016  z  1.26
+  tau m     truth 0.050  estimate 0.042  (ML 0.040)  95 % [0.018, 0.072]
+  tau beta  truth 0.080  estimate 0.064  (ML 0.061)  95 % [0.048, 0.084]
+  share from the group, mean over subjects: m 0.50, beta 0.37; E[λ] 0.45–1.39
+round 1 summaries converged: 23 of 24 (all pooled)
+round 1: 11 iterations, converged true
+  m         truth  0.550  estimate  0.557  se 0.012  z  0.60
+  within1   truth  0.100  estimate  0.129  se 0.019  z  1.52
+  within2   truth -0.100  estimate -0.075  se 0.018  z  1.42
+  to2from1  truth  0.150  estimate  0.129  se 0.015  z -1.40
+  to1from2  truth  0.000  estimate  0.018  se 0.016  z  1.16
+  tau m     truth 0.050  estimate 0.039  (ML 0.036)  95 % [0.003, 0.069]
+  tau beta  truth 0.080  estimate 0.062  (ML 0.059)  95 % [0.046, 0.082]
+  share from the group, mean over subjects: m 0.56, beta 0.39; E[λ] 0.44–1.39
 error of each subject's θ against the truth (RMSE over subjects and coefficients):
-  its own estimate I⁻¹r (round 0)        0.0390
+  its own estimate I⁻¹r (round 0)        0.0560
   the independent fit's posterior mean   0.0366
-  the group's posterior mean (round 0)   0.0340
-  the refit's posterior mean             0.0356
-  the group's posterior mean (round 1)   0.0362
+  the group's posterior mean (round 0)   0.0423
+  the refit's posterior mean             0.0352
+  the group's posterior mean (round 1)   0.0429
 round 1 against round 0:
-  γ moves by at most 0.0081 (0.49 of its standard error)
-  tau [0.041, 0.0688] -> [0.0385, 0.0645]
-  the refit's mean against the group's posterior mean (round 0): RMSE 0.0047
+  γ moves by at most 0.0019 (0.12 of its standard error)
+  tau [0.0421, 0.0638] -> [0.0385, 0.0618]
+  the refit's mean against the group's posterior mean (round 0): RMSE 0.0174

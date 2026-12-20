@@ -101,9 +101,11 @@ function ms_unvech(v, k)
     return X
 end
 
-function ms_dense_objective(params, M, Ui, Vi, ys, us)
+function ms_dense_objective(params, M, Ui, Vi, ys, us; noise=false)
     k, mx = size(params.A, 1), size(params.B, 2)
+    p = size(params.R, 1)
     sizes = [k * k, k, k * mx, k * (k + 1) ÷ 2, k, k * (k + 1) ÷ 2]
+    noise && push!(sizes, p * (p + 1) ÷ 2)
     stops = cumsum(sizes)
     part(i, z) = z[(stops[i] - sizes[i] + 1):stops[i]]
     vs = [zeros(0, size(y, 2)) for y in ys]
@@ -120,6 +122,7 @@ function ms_dense_objective(params, M, Ui, Vi, ys, us)
                 P0=ms_unvech(part(6, z), k),
             ),
         )
+        noise && (moved = merge(moved, (; R=ms_unvech(part(7, z), p))))
         D = A - M
         return mi_reference_nll(moved, ys, us, vs, zeros(0, length(ys))) +
                dot(D, Ui * D * Vi) / 2
@@ -132,6 +135,7 @@ function ms_dense_objective(params, M, Ui, Vi, ys, us)
         params.x0,
         ms_vech(params.P0),
     )
+    noise && (z = vcat(z, ms_vech(params.R)))
     return f, z
 end
 
@@ -240,7 +244,8 @@ end
     ms = mean_summary(
         lds, ys; ux=us, nuisance=(:b, :B, :Q, :x0, :P0), polish=30, gtol=1e-9, rtol=1e-10
     )
-    @test isempty(ms.diagnostics.held)
+    @test ms.diagnostics.held == [:R]
+    @test ms.parameters.Q != lds.state_model.Q && !haskey(ms.parameters, :R)
     @test ms.diagnostics.converged
     @test ms.diagnostics.status in (:converged, :floor)
     @test !any(ms.diagnostics.cg_breakdown)
@@ -253,6 +258,7 @@ end
     defaults = @test_logs mean_summary(lds, ys; ux=us)
     @test defaults.diagnostics.held == [:P0]
     @test defaults.diagnostics.converged
+    @test haskey(defaults.parameters, :R)
     # too few Newton steps: not converged, with a warning
     short = @test_logs (:warn, r"did not converge") mean_summary(
         lds, ys; ux=us, em=0, polish=1, gtol=1e-12
@@ -284,11 +290,71 @@ end
     @test isempty(ms.diagnostics.negative)
     @test ms.eigenvalues ≈ eigvals(ms.Ahat)
 
+    # The noise covariance profiled with every other block: the Schur complement
+    # over R's free entries too, without a prior on R and with the default one
+    # (1 % of the observations, centred at the fit's R). The polished R is not
+    # the fit's.
+    every_r = (:b, :B, :Q, :x0, :P0, :R)
+    R0 = Matrix(lds.obs_model.R)
+    p_obs = lds.obs_dim
+    for strength in (0.0, 0.01)
+        msr = mean_summary(
+            lds,
+            ys;
+            ux=us,
+            nuisance=every_r,
+            noise_strength=strength,
+            polish=40,
+            gtol=1e-9,
+            rtol=1e-10,
+        )
+        count = strength * sum(size(y, 2) for y in ys)
+        @test msr.diagnostics.noise_count == count
+        @test isempty(msr.diagnostics.held) && msr.diagnostics.converged
+        @test haskey(msr.diagnostics.conditioning, :R)
+        @test msr.parameters.R != R0 && isposdef(Symmetric(msr.parameters.R))
+        params_r = merge(mi_params(lds), msr.parameters, (; D=zeros(p_obs, 0)))
+        f0, zr = ms_dense_objective(params_r, M, Ui, Vi, ys, us; noise=true)
+        function fr(z)
+            R = ms_unvech(z[(end - p_obs * (p_obs + 1) ÷ 2 + 1):end], p_obs)
+            return f0(z) + count / 2 * (logdet(R) + tr(R \ R0))
+        end
+        gr = ForwardDiff.gradient(fr, zr)
+        @test norm(gr) < 1e-5 * (1 + norm(zr))
+        @test fr(zr) ≈ msr.objective rtol = 1e-10
+        Hr = ForwardDiff.hessian(fr, zr)
+        rest_r = (k * k + 1):length(zr)
+        Sr = Hr[a, a] - Hr[a, rest_r] * (Hr[rest_r, rest_r] \ Hr[rest_r, a])
+        information_r = F' * ΠF - ΠF' * (Sr \ ΠF)
+        @test msr.information ≈ (information_r + information_r') / 2 rtol = 1e-5
+        # Profiling R takes information away.
+        @test tr(msr.information) < tr(ms.information)
+        @test laplace_objective(
+            information_cache(lds, ys; ux=us),
+            F,
+            U,
+            V,
+            ms.theta;
+            nuisance=every_r,
+            noise_strength=strength,
+            polish=40,
+            gtol=1e-9,
+        ) ≈ msr.objective rtol = 1e-8
+    end
+    # A stronger prior holds R nearer its centre; a centre of another size or
+    # one that is not positive definite is refused.
+    near(strength) =
+        norm(mean_summary(lds, ys; ux=us, noise_strength=strength).parameters.R - R0)
+    @test near(1.0) < near(0.01)
+    @test_throws DimensionMismatch mean_summary(lds, ys; ux=us, noise_centre=zeros(2, 2))
+    @test_throws ArgumentError mean_summary(lds, ys; ux=us, noise_centre=-R0)
+    @test_throws ArgumentError mean_summary(lds, ys; ux=us, noise_strength=-1)
+
     # P0 and x0 held at the cache's values: the Schur complement without them
     held = mean_summary(
         lds, ys; ux=us, nuisance=(:b, :B, :Q), polish=30, gtol=1e-9, rtol=1e-10
     )
-    @test held.diagnostics.held == [:x0, :P0]
+    @test held.diagnostics.held == [:x0, :P0, :R]
     @test held.parameters.P0 == lds.state_model.P0
     @test held.parameters.x0 == lds.state_model.x0
     params_h = merge(mi_params(lds), held.parameters, (; D=zeros(lds.obs_dim, 0)))
@@ -335,7 +401,9 @@ end
     ys, us = ms_data(rng, lds)
     fit!(lds, ys; ux=us, max_iter=40, progress=false)
     ms_normalize!(lds, ys, us)
-    options = (; ux=us, polish=40, gtol=1e-8, rtol=1e-9)
+    # (a stronger prior on R than the default: with these few trials a profiled
+    # Q heads for singularity otherwise)
+    options = (; ux=us, polish=40, gtol=1e-8, rtol=1e-9, noise_strength=0.1)
     before = mean_summary(lds, ys; options...)
     @test all(<=(1e-9), before.diagnostics.cg_residuals)
     T = randn(rng, 3, 3) + 2I
@@ -392,9 +460,11 @@ so; with `Q` held the mode is interior. =#
     @test !stuck.diagnostics.converged
     @test stuck.diagnostics.status === :boundary
     @test occursin("not converged", sprint(show, stuck))
-    held = @test_logs mean_summary(full, ys; ux=us, nuisance=(:b, :B, :x0))
+    held = @test_logs mean_summary(full, ys; ux=us, nuisance=(:b, :B, :x0, :R))
     @test held.diagnostics.converged
     @test held.diagnostics.held == [:Q, :P0]
+    @test mean_summary(full, ys; ux=us, nuisance=(:b, :B, :x0)).diagnostics.held ==
+        [:Q, :P0, :R]
 end
 
 @testset "mean summaries: the projection and what is refused" begin

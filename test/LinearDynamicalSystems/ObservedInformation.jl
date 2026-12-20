@@ -22,7 +22,7 @@ function oi_coordinate_params(params, names, c)
         else
             r, s = name[2], name[3]
             out[b][r, s] += c[i]
-            (b in (:Q, :P0) && r != s) && (out[b][s, r] += c[i])
+            (b in (:Q, :P0, :R) && r != s) && (out[b][s, r] += c[i])
         end
     end
     return NamedTuple{keys(params)}(Tuple(out[b] for b in keys(params)))
@@ -53,9 +53,22 @@ end
 
 # The dense observed information against the Hessian of the reference. One
 # chunk size for every case, so ForwardDiff compiles the nested duals once.
-function oi_against_reference(rng; kwargs...)
+function oi_against_reference(rng; noise=false, structure=nothing, kwargs...)
     lds, ys, us, vs, u0 = oi_case(rng; kwargs...)
-    cache = information_cache(lds, ys; ux=us, uy=vs, ux0=u0)
+    if structure !== nothing
+        om = lds.obs_model
+        diagonal = structure === :diagonal
+        blocks = diagonal ? nothing : structure
+        R = diagonal ? Matrix(Diagonal(diag(om.R))) : copy(om.R)
+        diagonal || SSD._project_R_blocks!(R, blocks)
+        lds = LinearDynamicalSystem(
+            lds.state_model,
+            GaussianObservationModel(;
+                C=om.C, R, d=om.d, D=om.D, R_diagonal=diagonal, R_blocks=blocks
+            ),
+        )
+    end
+    cache = information_cache(lds, ys; ux=us, uy=vs, ux0=u0, noise)
     H = observed_information(cache)
     params = mi_params(lds)
     u0m = u0 === nothing ? zeros(0, length(ys)) : u0
@@ -89,6 +102,59 @@ oi_pair(v, w) = dot(SSD._flatten_direction(v), SSD._flatten_direction(w))
     @test first(H.names) == (:A, 1, 1)
     @test (:Q, 2, 1) in H.names && !((:Q, 1, 2) in H.names)
     @test (:B0, 3, 2) in H.names && !any(n -> n[1] === :x0, H.names)
+end
+
+@testset "observed information with the noise covariance a parameter" begin
+    rng = StableRNG(57)
+    for case in (
+        (;),
+        (; q0=2, tsteps=[2, 5, 5, 3]),
+        (; structure=:diagonal),
+        (; structure=[[1, 3], [2, 4]]),
+        (; tsteps=[10], mx=0, my=0),
+    )
+        H, reference = oi_against_reference(rng; noise=true, case...)
+        @test H.matrix ≈ reference rtol = 1e-7
+        @test H.asymmetry < 1e-10
+        @test haskey(H.conditioning, :R)
+        r_names = filter(n -> n[1] === :R, H.names)
+        expected = if get(case, :structure, nothing) === :diagonal
+            4
+        elseif get(case, :structure, nothing) === nothing
+            10
+        else
+            6
+        end
+        @test length(r_names) == expected
+        @test last(H.names)[1] === :R
+    end
+    # The score's R block is the reference's gradient; without `noise` the
+    # cache has no R block, and its other blocks are the same.
+    lds, ys, us, vs, u0 = oi_case(rng)
+    with = information_cache(lds, ys; ux=us, uy=vs, ux0=u0, noise=true)
+    without = information_cache(lds, ys; ux=us, uy=vs, ux0=u0)
+    score = marginal_score(with)
+    @test keys(score)[end] === :R && !haskey(marginal_score(without), :R)
+    @test marginal_score(without; blocks=(:R,)).R == score.R
+    @test score.A == marginal_score(without).A
+    params = mi_params(lds)
+    g = ForwardDiff.gradient(
+        R -> mi_reference_nll(merge(params, (; R=(R + R') / 2)), ys, us, vs, zeros(0, 4)),
+        params.R,
+    )
+    @test score.R ≈ -(g + g') / 2 rtol = 1e-8
+    @test_throws ArgumentError observed_information(without; blocks=(:A, :R))
+    # A direction's product has R's block, and matches differences of the score.
+    v = oi_random_direction(rng, SSD._parameter_values(with))
+    v = merge(v, (; R=SSD._sym_part(v.R)))
+    out = observed_information_mul(with, v)
+    fd = SSD._fd_information_mul(with, v; h=1e-5)
+    for b in keys(out)
+        @test out[b] ≈ fd[b] rtol = 1e-5 atol = 1e-6
+    end
+    w = oi_random_direction(rng, SSD._parameter_values(with))
+    w = merge(w, (; R=SSD._sym_part(w.R)))
+    @test oi_pair(w, out) ≈ oi_pair(v, observed_information_mul(with, w)) rtol = 1e-9
 end
 
 @testset "observed information when Q or P0 is ill-conditioned" begin
