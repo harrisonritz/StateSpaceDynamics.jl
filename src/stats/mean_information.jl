@@ -96,6 +96,11 @@ end
 # closed-form update of `A`).
 const _HOLDABLE = (:Q, :x0, :B0, :P0)
 const _NUISANCE = (:b, :B, :Q, :x0, :B0, :P0)
+#= The default: every block but `P0`. With a flat prior `P0`'s maximiser needs
+more trials than its `k(k + 1)/2` free entries, which no realistic fit has
+(560 trials against 2080 entries at `k = 64`), and holding it changed the
+information for `A` by a few percent in the prototype. =#
+const _DEFAULT_NUISANCE = (:b, :B, :Q, :x0, :B0)
 
 function _held_blocks(nuisance)
     names = Tuple(Symbol(b) for b in nuisance)
@@ -114,7 +119,7 @@ function _MeanPrior(
     U::AbstractMatrix,
     V::AbstractMatrix,
     θ::AbstractVector;
-    nuisance=_NUISANCE,
+    nuisance=_DEFAULT_NUISANCE,
 )
     T = promote_type(eltype(F), eltype(U), eltype(V), eltype(θ))
     k = size(U, 1)
@@ -153,16 +158,11 @@ function _mean_gradient(cache::MarginalCache, p::_MeanPrior)
 end
 
 #= The Hessian of `f` along each direction: the observed information plus `Π` on
-`A`. The one place the information operator is called, so that a threaded
-operator over many directions can replace the loop. =#
+`A`. The one place the information operator is called; it runs the directions
+on Julia's threads. =#
 function _mean_hessian_mul(cache::MarginalCache, p::_MeanPrior, directions::AbstractVector)
-    # The operator is linear: each direction goes in at unit norm and its image is
-    # scaled back, so that an operator by finite differences steps a fixed length.
-    out = map(directions) do v
-        scale = norm(_flat(v))
-        iszero(scale) && return map(zero, v)
-        return _scale(scale, observed_information_mul(cache, _scale(inv(scale), v)))
-    end
+    # The exact operator (the tangent smoother), one task per direction.
+    out = observed_information_mul(cache, collect(directions))
     return [
         _mask(p, merge(h, (A=h.A .+ _apply_Π(p, v.A),))) for (h, v) in zip(out, directions)
     ]
@@ -657,7 +657,7 @@ function Base.show(io::IO, ms::MeanSummary)
 end
 
 """
-    mean_summary(cache, F, U, V; centre, nuisance=(:b, :B, :Q, :x0, :B0, :P0),
+    mean_summary(cache, F, U, V; centre, nuisance=(:b, :B, :Q, :x0, :B0),
                  polish=5, em=10, gtol=1e-6, rtol=1e-6, maxiter=200,
                  names=nothing) -> MeanSummary
     mean_summary(lds, y; ux0=nothing, ux=nothing, uy=nothing, centre=nothing,
@@ -690,10 +690,11 @@ priors) profiled out:
 
 `nuisance` names the blocks of `ψ` that are profiled; `Q`, `x0`/`B0` and
 `P0` may be left out of it, and are then held at the cache's values (the
-summary is conditional on them; `b` and `B` are always profiled). With fewer
-trials than `P0` has free entries, `P0`'s maximiser under the flat prior is
-singular, which makes the polish and the solves ill-conditioned: hold `P0`
-(and `x0`) then.
+summary is conditional on them; `b` and `B` are always profiled). By default
+`P0` is held: with fewer trials than its `k(k + 1)/2` free entries, its
+maximiser under the flat prior is singular, which makes the polish and the
+solves ill-conditioned, and realistic fits have far fewer trials than that.
+Name `:P0` to profile it when the trials allow.
 
 The likelihood is the plug-in one of the cache ([`information_cache`](@ref)):
 conditional on the emission (`Ĥ`, `R`, `d`, `D`) and on `U` and `V`. The
@@ -714,7 +715,7 @@ function mean_summary(
     U::AbstractMatrix,
     V::AbstractMatrix;
     centre::AbstractVector,
-    nuisance=_NUISANCE,
+    nuisance=_DEFAULT_NUISANCE,
     polish::Int=5,
     em::Int=10,
     gtol::Real=1e-6,
@@ -806,7 +807,7 @@ function mean_summary(
 end
 
 """
-    laplace_objective(cache, F, U, V, θ; nuisance=(:b, :B, :Q, :x0, :B0, :P0),
+    laplace_objective(cache, F, U, V, θ; nuisance=(:b, :B, :Q, :x0, :B0),
                       polish=5, em=10, gtol=1e-6) -> Real
 
 The objective of [`mean_summary`](@ref) at its mode for the centre `θ`:
@@ -822,7 +823,7 @@ function laplace_objective(
     U::AbstractMatrix,
     V::AbstractMatrix,
     θ::AbstractVector;
-    nuisance=_NUISANCE,
+    nuisance=_DEFAULT_NUISANCE,
     polish::Int=5,
     em::Int=10,
     gtol::Real=1e-6,
