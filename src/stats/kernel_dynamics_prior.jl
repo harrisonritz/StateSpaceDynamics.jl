@@ -236,6 +236,12 @@ mutable struct KernelMNPrior{T<:Real,PU<:KernelPrior{T},PV<:KernelPrior{T}}
     # successor; empty until the posterior exists
     excess::Matrix{T}
     iteration::Int
+    # a given Gaussian prior on `θ = [m; β]` (`set_given_prior!`): centre and
+    # precision, or nothing. Under it `m` has a posterior too: its variance and
+    # its covariance with each coefficient (zero otherwise).
+    given::Union{Nothing,Tuple{Vector{T},Matrix{T}}}
+    m_var::T
+    m_cov::Vector{T}
 end
 
 function KernelMNPrior(
@@ -260,7 +266,8 @@ function KernelMNPrior(
         ArgumentError("projection must be :noise_weighted or :euclidean; got :$projection"),
     )
     scale = T(latent_scale)
-    isfinite(scale) && scale >= 0 || throw(ArgumentError("latent_scale must be finite and nonnegative"))
+    isfinite(scale) && scale >= 0 ||
+        throw(ArgumentError("latent_scale must be finite and nonnegative"))
     (scale == 0 || projection === :noise_weighted) ||
         throw(ArgumentError("latent_scale needs projection=:noise_weighted"))
     weight_iters >= 1 || throw(ArgumentError("weight_iters must be at least 1"))
@@ -289,6 +296,9 @@ function KernelMNPrior(
         nothing,
         zeros(T, 0, 0),
         0,
+        nothing,
+        zero(T),
+        zeros(T, mean_basis === nothing ? 0 : length(mean_basis.names)),
     )
 end
 
@@ -313,12 +323,16 @@ end
 
 # The columns in the latents' coordinates at the loading `H` (empty: as given):
 # `P l_c` and `H' r_c`, `P = (H'H + ridge)⁻¹H'`.
-function _mean_columns(mb::MNMeanBasis{T}, H::AbstractMatrix{T}, ridge=nothing) where {T<:Real}
+function _mean_columns(
+    mb::MNMeanBasis{T}, H::AbstractMatrix{T}, ridge=nothing
+) where {T<:Real}
     isempty(H) && return mb.left, mb.right
     P = _projection_gram(H, ridge) \ H'
     return P * mb.left, H' * mb.right
 end
-_mean_columns(kp::KernelMNPrior) = _mean_columns(kp.mean_basis, kp.loading, _mn_latent_ridge(kp))
+function _mean_columns(kp::KernelMNPrior)
+    return _mean_columns(kp.mean_basis, kp.loading, _mn_latent_ridge(kp))
+end
 
 # The prior mean `m I + a diag(β_c) b'` at the columns `cols` (default: the
 # current loading's).
@@ -346,6 +360,35 @@ function _mean_col_extra(mb::MNMeanBasis{T}, cols, Ui::AbstractMatrix{T}) where 
     X = b * (_column_cov(mb) .* (a' * Ui * a)) * b'
     return Matrix(Symmetric((X .+ X') ./ 2))
 end
+
+# The same with `m`'s uncertainty under a given prior on `[m; β]`: the identity
+# term's variance, and its covariance with the columns' coefficients.
+function _mn_row_extra(kp::KernelMNPrior{T}, cols, Vi::AbstractMatrix{T}) where {T<:Real}
+    mb = kp.mean_basis
+    X = mb === nothing ? zeros(T, size(Vi)) : _mean_row_extra(mb, cols, Vi)
+    kp.given === nothing && return X
+    X = X .+ kp.m_var .* Vi
+    if mb !== nothing
+        a, b = cols
+        cross = Vi * b * Diagonal(kp.m_cov[mb.coef]) * a'
+        X = X .+ cross .+ cross'
+    end
+    return Matrix(Symmetric((X .+ X') ./ 2))
+end
+function _mn_col_extra(kp::KernelMNPrior{T}, cols, Ui::AbstractMatrix{T}) where {T<:Real}
+    mb = kp.mean_basis
+    X = mb === nothing ? zeros(T, size(Ui)) : _mean_col_extra(mb, cols, Ui)
+    kp.given === nothing && return X
+    X = X .+ kp.m_var .* Ui
+    if mb !== nothing
+        a, b = cols
+        cross = Ui * a * Diagonal(kp.m_cov[mb.coef]) * b'
+        X = X .+ cross .+ cross'
+    end
+    return Matrix(Symmetric((X .+ X') ./ 2))
+end
+_mn_has_extra(kp::KernelMNPrior) = kp.mean_basis !== nothing || kp.given !== nothing
+_mn_columns(kp::KernelMNPrior) = kp.mean_basis === nothing ? nothing : _mean_columns(kp)
 
 # The prior's centre and precision of each coefficient: `μ_g` and `E[λ_p]/τ_g²`
 # in a pooled group, `0` and `1/sd²` otherwise.
@@ -412,6 +455,7 @@ function _mn_update_mean!(
     Â = kp.posterior.mean
     mb = kp.mean_basis
     identity = kp.mean === :identity
+    kp.given === nothing || return _mn_update_given!(kp, Ui, Vi)
     if mb === nothing
         if identity
             m = tr(Ui * Â * Vi) / tr(Ui * Vi)
@@ -445,6 +489,156 @@ function _mn_update_mean!(
         _mean_groups!(mb)
     end
     mb.started = true
+    return kp
+end
+
+"""
+    _mn_update_given!(kp, Ui, Vi)
+
+Under a given prior `θ = [m; β] ~ N(c, Π⁻¹)` ([`set_given_prior!`](@ref)):
+`q(θ)`, jointly Gaussian and exact given `q(A)`, `U` and `V`. Its precision is
+the Gram matrix of `I` and the basis's terms under `V⁻¹ ⊗ U⁻¹` plus `Π`. The
+basis's own priors (its groups, `μ`, `τ` and `λ`) are not used.
+"""
+function _mn_update_given!(
+    kp::KernelMNPrior{T}, Ui::AbstractMatrix{T}, Vi::AbstractMatrix{T}
+) where {T<:Real}
+    Â = kp.posterior.mean
+    mb = kp.mean_basis
+    identity = kp.mean === :identity
+    centre, precision = kp.given
+    P = mb === nothing ? 0 : _mean_count(mb)
+    d = P + identity
+    G = zeros(T, d, d)
+    h = zeros(T, d)
+    rows = (1 + identity):d
+    if identity
+        G[1, 1] = tr(Ui * Vi)
+        h[1] = tr(Ui * Â * Vi)
+    end
+    if mb !== nothing
+        a, b = _mean_columns(kp)
+        S = _mean_onehot(mb)
+        G[rows, rows] .= S' * ((a' * Ui * a) .* (b' * Vi * b)) * S
+        h[rows] .= S' * vec(sum((Ui * Â * Vi * b) .* a; dims=1))
+        if identity
+            g0β = S' * vec(sum((Ui * Vi * b) .* a; dims=1))
+            G[1, rows] .= g0β
+            G[rows, 1] .= g0β
+        end
+    end
+    Λ = Symmetric((G .+ G') ./ 2 .+ precision)
+    cov = Matrix(Symmetric(inv(cholesky(Λ))))
+    mean = cov * (h .+ precision * centre)
+    if identity
+        kp.m, kp.m_var = mean[1], cov[1, 1]
+        kp.m_cov = cov[rows, 1]
+    end
+    if mb !== nothing
+        mb.mean = mean[rows]
+        mb.cov = cov[rows, rows]
+        mb.started = true
+    end
+    return kp
+end
+
+# `q(θ)` of `θ = [m; β]`: its mean and covariance (`m` a point without a given
+# prior: zero variance).
+function _mn_theta(kp::KernelMNPrior{T}) where {T<:Real}
+    mb = kp.mean_basis
+    identity = kp.mean === :identity
+    P = mb === nothing ? 0 : _mean_count(mb)
+    d = P + identity
+    mean, cov = zeros(T, d), zeros(T, d, d)
+    rows = (1 + identity):d
+    if identity
+        mean[1], cov[1, 1] = kp.m, kp.m_var
+    end
+    if mb !== nothing
+        mean[rows] .= mb.mean
+        cov[rows, rows] .= mb.cov
+        if identity
+            cov[rows, 1] .= kp.m_cov
+            cov[1, rows] .= kp.m_cov
+        end
+    end
+    return mean, cov
+end
+
+# `E[log p(θ)] + H[q(θ)]` under a given prior.
+function _given_bound(kp::KernelMNPrior{T}) where {T<:Real}
+    centre, precision = kp.given
+    mean, cov = _mn_theta(kp)
+    e = mean .- centre
+    d = length(mean)
+    return (
+        logdet(Symmetric(precision)) + logdet(Symmetric(cov)) + d - dot(e, precision, e) -
+        dot(precision, cov)
+    ) / 2
+end
+
+"""
+    set_given_prior!(prior::KernelMNPrior, centre, precision; names=nothing) -> prior
+
+Give the mean's coefficients `θ = [m; β]` of a [`KernelMNPrior`](@ref) the
+fixed Gaussian prior `N(centre, precision⁻¹)`, jointly: `m` first (with
+`mean = :identity`), then the coefficients of the prior's
+[`MNMeanBasis`](@ref), the order of [`mean_design`](@ref)'s `names`. With
+`names` (one per entry of `centre`), the entries are matched to those names in
+any order. This is how a group's estimate reaches one subject's refit
+([`fit_group`](@ref)'s `refit_mean` and the inverse of `refit_cov`).
+
+Under it the fit holds `q(m, β)` jointly Gaussian in place of `m`'s maximiser
+and the basis's own priors: the basis's groups, `μ`, `τ` and Student-t scales
+are not used or updated. `precision` must be symmetric positive definite.
+[`clear_given_prior!`](@ref) restores the basis's priors.
+"""
+function set_given_prior!(
+    kp::KernelMNPrior{T},
+    centre::AbstractVector{<:Real},
+    precision::AbstractMatrix{<:Real};
+    names=nothing,
+) where {T<:Real}
+    own = kp.mean === :identity ? ["m"] : String[]
+    kp.mean_basis === nothing || append!(own, kp.mean_basis.names)
+    d = length(own)
+    d > 0 || throw(ArgumentError("the prior's mean has no coefficients"))
+    length(centre) == d && size(precision) == (d, d) || throw(
+        DimensionMismatch(
+            "the mean has $d coefficients ($(join(own, ", "))); the given prior " *
+            "has $(length(centre)) and $(join(size(precision), " × "))",
+        ),
+    )
+    order = collect(1:d)
+    if names !== nothing
+        given_names = collect(String, names)
+        length(given_names) == d && Set(given_names) == Set(own) || throw(
+            ArgumentError(
+                "names must be the mean's coefficients ($(join(own, ", "))) in some order",
+            ),
+        )
+        order = [findfirst(==(name), given_names) for name in own]
+    end
+    all(isfinite, centre) && all(isfinite, precision) ||
+        throw(ArgumentError("the given prior must be finite"))
+    P = Matrix{T}(precision)[order, order]
+    P ≈ P' || throw(ArgumentError("the given precision must be symmetric"))
+    P = Matrix(Symmetric((P .+ P') ./ 2))
+    isposdef(Symmetric(P)) ||
+        throw(ArgumentError("the given precision must be positive definite"))
+    kp.given = (Vector{T}(centre)[order], P)
+    return kp
+end
+
+"""
+    clear_given_prior!(prior::KernelMNPrior) -> prior
+
+Remove the given prior of the mean's coefficients; `m` is again a maximiser.
+"""
+function clear_given_prior!(kp::KernelMNPrior{T}) where {T<:Real}
+    kp.given = nothing
+    kp.m_var = zero(T)
+    fill!(kp.m_cov, zero(T))
     return kp
 end
 
@@ -537,6 +731,140 @@ function kernel_weights(kp::KernelMNPrior)
     )
 end
 
+# ----------------------------------------------------------------------------
+# The whole fitted state, to save and to restore
+# ----------------------------------------------------------------------------
+
+const _TREE_STATE = (
+    :centre,
+    :sd,
+    :node_mean,
+    :node_cov,
+    :sds,
+    :corr,
+    :psi,
+    :root,
+    :root_centre,
+    :unit_structure,
+    :rate,
+    :lambda,
+    :loglambda,
+)
+const _MEAN_STATE = (:mean, :cov, :mu, :tau, :rate, :lambda, :loglambda, :started)
+
+function _weights_state(prior::KernelPrior)
+    trees = [
+        NamedTuple{_TREE_STATE}(Tuple(deepcopy(getfield(tree, f)) for f in _TREE_STATE)) for
+        tree in prior.trees
+    ]
+    return (;
+        weights=copy(prior.weights),
+        weights_cov=copy(prior.weights_cov),
+        initialized=prior.initialized,
+        trees,
+    )
+end
+
+function _restore!(target, value, what)
+    size(target) == size(value) ||
+        throw(DimensionMismatch("the saved $what has another size than this prior's"))
+    return copyto!(target, value)
+end
+
+function _seed_weights!(prior::KernelPrior{T}, state, what) where {T<:Real}
+    length(state.weights) == length(prior.weights) &&
+        length(state.trees) == length(prior.trees) || throw(
+        DimensionMismatch("the saved $what prior has other weights or trees than this one"),
+    )
+    prior.weights = Vector{T}(state.weights)
+    prior.weights_cov = Matrix{T}(state.weights_cov)
+    for (tree, saved) in zip(prior.trees, state.trees)
+        for f in _TREE_STATE
+            value = getfield(saved, f)
+            if f === :unit_structure
+                tree.unit_structure = deepcopy(value)
+            elseif isconst(typeof(tree), f)
+                _restore!(getfield(tree, f), value, "tree's $f")
+            else
+                setfield!(tree, f, deepcopy(value))
+            end
+        end
+    end
+    prior.initialized = state.initialized
+    return prior
+end
+
+"""
+    prior_state(prior::KernelMNPrior) -> NamedTuple
+
+Everything a fit has put into a [`KernelMNPrior`](@ref), as copies: the
+receiver and sender priors' weights, their covariance and every fitted field
+of their trees (`rows`, `cols`), the mean's `m`, the state of its
+[`MNMeanBasis`](@ref) (`mean_basis`: `q(β)`, `μ`, `τ` and the Student-t
+scales) and the latent ridge. [`seed!`](@ref) puts it back.
+"""
+function prior_state(kp::KernelMNPrior)
+    mb = kp.mean_basis
+    basis = if mb === nothing
+        nothing
+    else
+        NamedTuple{_MEAN_STATE}(Tuple(deepcopy(getfield(mb, f)) for f in _MEAN_STATE))
+    end
+    return (;
+        rows=_weights_state(kp.rows),
+        cols=kp.rows === kp.cols ? nothing : _weights_state(kp.cols),
+        m=kp.m,
+        m_var=kp.m_var,
+        m_cov=copy(kp.m_cov),
+        mean_basis=basis,
+        latent_ridge=kp.latent_ridge === nothing ? nothing : copy(kp.latent_ridge),
+    )
+end
+
+"""
+    seed!(prior::KernelMNPrior, state) -> prior
+
+Restore a state saved by [`prior_state`](@ref) into a prior of the same
+structure (the same kernels, trees and mean basis), so that a fit goes on from
+it: the weights are taken as fitted, and the fit's start does not re-centre
+them. The posterior `q(A)` is not part of the state; the fit's start computes
+it from the model it is given. The latent ridge is in the coordinates of the
+latents of the saved fit, so seed a model that starts from that fit's
+parameters. A given prior ([`set_given_prior!`](@ref)) is not part of the
+state either.
+"""
+function seed!(kp::KernelMNPrior{T}, state) where {T<:Real}
+    (kp.mean_basis === nothing) == (state.mean_basis === nothing) ||
+        throw(ArgumentError("the saved state and this prior differ in having a mean basis"))
+    _seed_weights!(kp.rows, state.rows, "receiver")
+    if kp.rows !== kp.cols
+        state.cols === nothing &&
+            throw(ArgumentError("the saved state has one prior for receivers and senders"))
+        _seed_weights!(kp.cols, state.cols, "sender")
+    end
+    mb = kp.mean_basis
+    (mb === nothing) == (state.mean_basis === nothing) ||
+        throw(ArgumentError("the saved state and this prior differ in having a mean basis"))
+    kp.m = T(state.m)
+    kp.m_var = T(state.m_var)
+    _restore!(kp.m_cov, state.m_cov, "covariance of m")
+    if mb !== nothing
+        for f in _MEAN_STATE
+            value = getfield(state.mean_basis, f)
+            if f === :started
+                mb.started = value
+            else
+                size(value) == size(getfield(mb, f)) ||
+                    throw(DimensionMismatch("the saved mean basis's $f has another size"))
+                setfield!(mb, f, deepcopy(value))
+            end
+        end
+    end
+    kp.latent_ridge =
+        state.latent_ridge === nothing ? nothing : Matrix{T}(state.latent_ridge)
+    return kp
+end
+
 # The receivers' and senders' w-step counts (`kernel_unit_steps`), once when the
 # two are one prior.
 function kernel_unit_steps(kp::KernelMNPrior)
@@ -571,16 +899,14 @@ end
 function _mn_row_moment(kp::KernelMNPrior{T}, V::AbstractMatrix{T}) where {T<:Real}
     Vi = _symmetric_inverse(V)
     M = _loading_moment(_mn_centred(kp), Vi)
-    kp.mean_basis === nothing ||
-        (M += _mean_row_extra(kp.mean_basis, _mean_columns(kp), Vi))
+    _mn_has_extra(kp) && (M += _mn_row_extra(kp, _mn_columns(kp), Vi))
     return M
 end
 function _mn_col_moment(kp::KernelMNPrior{T}, U::AbstractMatrix{T}) where {T<:Real}
     qc = _mn_centred(kp)
     Ui = _symmetric_inverse(U)
     M = qc.mean' * Ui * qc.mean + _loading_excess(qc, Ui)
-    kp.mean_basis === nothing ||
-        (M += _mean_col_extra(kp.mean_basis, _mean_columns(kp), Ui))
+    _mn_has_extra(kp) && (M += _mn_col_extra(kp, _mn_columns(kp), Ui))
     return Matrix(Symmetric((M .+ M') ./ 2))
 end
 
@@ -706,7 +1032,13 @@ function _mn_bound(kp::KernelMNPrior{T}) where {T<:Real}
     FU, FV = cholesky(Symmetric(U)), cholesky(Symmetric(V))
     prior_term = -k / 2 * (logdet(FU) + logdet(FV)) - tr(FU \ _mn_row_moment(kp, V)) / 2
     entropy = k * (logabsdet(q.left)[1] + logabsdet(q.right)[1]) + sum(log, q.var) / 2
-    mean_term = kp.mean_basis === nothing ? zero(T) : _mean_bound(kp.mean_basis)
+    mean_term = if kp.given !== nothing
+        _given_bound(kp)
+    elseif kp.mean_basis === nothing
+        zero(T)
+    else
+        _mean_bound(kp.mean_basis)
+    end
     return prior_term +
            entropy +
            T(k * k) / 2 +

@@ -350,16 +350,20 @@ cross-check.
 
 ## 6. Priors and state for a refit
 
-- [ ] **A given prior on `θ = [m; β]`**, one dense block: a `d`-vector centre
+- [x] **A given prior on `θ = [m; β]`**, one dense block: a `d`-vector centre
   and `d × d` precision over `m` and the given coefficients jointly (the
   cavity's cross-terms couple them). Under it, `m` becomes coefficient 0 of a
   joint Gaussian `q(m, β)`: append the column `vec I` to the GLS system, with
-  `g0`, `h0` and `g0β` (`stats/kernel_dynamics_prior.jl:425-427`) as its Gram
-  row and right-hand side. `_mean_lambda!` and `_mean_groups!` skip given
-  coefficients, and `_mean_bound` uses the joint density. Without a given
-  block, the flat-prior MAP for `m` (`:436`) and the pooled groups are
-  unchanged.
-- [ ] **`seed!(kp, state)`**: restore the whole fitted state of the `A`
+  `g0`, `h0` and `g0β` as its Gram row and right-hand side. Without a given
+  block, the flat-prior MAP for `m` and the pooled groups are unchanged.
+  (2026-12-20: `set_given_prior!(kp::KernelMNPrior, centre, precision; names)`
+  and `clear_given_prior!`. The block covers all of `θ`, not a subset: the
+  basis's own groups, `μ`, `τ` and scales are then unused. `m`'s variance and
+  its covariance with `β` (`m_var`, `m_cov`) enter the row and column moments,
+  the bound and the loading polish's gradient. Tests in
+  `test/KernelPrior/GivenMeanPrior.jl`.)
+- [x] **`seed!(kp, state)`** (2026-12-20, with `prior_state(kp)`; `q(A)` is
+  not part of the state, the fit's start recomputes it): restore the whole fitted state of the `A`
   prior, not only its weights. For `rows` and `cols`: `weights`,
   `weights_cov`, `initialized` and every tree field (`centre`, `sd`,
   `root_centre`, `root`, `node_mean`, `node_cov`, `sds`, `corr`, `psi`,
@@ -369,7 +373,7 @@ cross-check.
   `_initialize_prior!`, which leaves the empirical centres NaN, and the tree
   update then gives NaN. Test: a seeded `fit!` with `max_iter = 0`
   reproduces the saved prior.
-- [ ] **Public `transform_latents!(lds, T)`** over `_apply_latent_gauge!`, for
+- [x] **Public `transform_latents!(lds, T)`** (S1) over `_apply_latent_gauge!`, for
   the gauge-invariance tests (and the aligned frame of §11).
 
 ## 7. Tests
@@ -630,7 +634,9 @@ developed together on one core (the user's choice). Two tracks share S4:
   `group_contrast`; tests in `test/Group/FitGroup.jl`. Not built: the
   per-trial sandwich beside the calibration, and the re-expansion check,
   which belongs to V6's rounds.)
-- [ ] S5. The given block on `[m; β]` and `seed!`; V6.
+- [~] S5. The given block on `[m; β]` and `seed!`; V6. (2026-12-20: the
+  given block, `prior_state` and `seed!` built and tested; V6, the rounds,
+  is open.)
 - [x] S6. Covariance weights, complete-data tier (§10), independent of S1–S3:
   `weight_summary` with the offset profiled, profiling of the non-pooled
   weights, the depth offset, exact profiles for weakly seen parcels, a given
@@ -722,3 +728,5 @@ existing dynameg fit holds or means, dynameg bumps `CONSTRAINED_VERSION`.
   (the default as built).
 - 2026-12-20: S4 built: `fit_group`, `group_contrast`, `calibrate_summaries`
   (§4, §5), tested against a brute-force restricted likelihood (V1).
+- 2026-12-20: S5's given prior on `[m; β]` covers every coefficient jointly
+  (not a subset), and replaces the basis's own priors while set.

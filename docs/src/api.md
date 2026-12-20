@@ -351,6 +351,13 @@ StateSpaceDynamics.MeanSummary
 laplace_objective
 ```
 
+### Priors and state for a refit
+
+```@docs
+prior_state
+seed!
+```
+
 ### Group models
 
 ```@docs

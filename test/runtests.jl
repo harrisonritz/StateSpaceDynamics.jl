@@ -877,6 +877,7 @@ using SSDTest
         include("KernelPrior/ScaleCorrelation.jl")
         include("KernelPrior/KernelCovariancePrior.jl")
         include("KernelPrior/KernelDynamicsPrior.jl")
+        include("KernelPrior/GivenMeanPrior.jl")
         include("KernelPrior/WeightInformation.jl")
     end
 

@@ -471,17 +471,19 @@ function _projected_dynamics_term(
     qc = _mn_centred(ka, _mn_mean(ka, cols))
     SU = _loading_moment(qc, Vi)
     SV = qc.mean' * Ui * qc.mean + _loading_excess(qc, Ui)
-    if mb !== nothing
-        SU += _mean_row_extra(mb, cols, Vi)
-        SV += _mean_col_extra(mb, cols, Ui)
+    if _mn_has_extra(ka)
+        SU += _mn_row_extra(ka, cols, Vi)
+        SV += _mn_col_extra(ka, cols, Ui)
     end
     g = -k / 2 * (logdet(FUk) + logdet(FVk)) - dot(Ui, SU) / 2
     sym(X) = (X .+ X') ./ 2
     GU = sym(-k / 2 .* Ui .+ Ui * SU * Ui ./ 2)
     GV = sym(-k / 2 .* Vi .+ Vi * SV * Vi ./ 2)
     grad = _projection_gradient(pu, FU, U, GU) .+ _projection_gradient(pv, FV, V, GV)
-    mb === nothing ||
-        (grad .+= _mean_loading_gradient(H, mb, cols, Ui, Vi, qc.mean, pu.ridge))
+    if mb !== nothing
+        m_cov = ka.given === nothing ? nothing : ka.m_cov
+        grad .+= _mean_loading_gradient(H, mb, cols, Ui, Vi, qc.mean, pu.ridge; m_cov)
+    end
     return g, grad
 end
 
@@ -501,7 +503,8 @@ function _mean_loading_gradient(
     Ui::AbstractMatrix{T},
     Vi::AbstractMatrix{T},
     D::AbstractMatrix{T},
-    ridge=nothing,
+    ridge=nothing;
+    m_cov=nothing,
 ) where {T<:Real}
     a, b = cols
     β = Diagonal(mb.mean[mb.coef])
@@ -509,6 +512,12 @@ function _mean_loading_gradient(
     X = Ui * D * Vi
     Ga = X * b * β .- Ui * a * (C̃ .* (b' * Vi * b))
     Gb = X' * a * β .- Vi * b * (C̃ .* (a' * Ui * a))
+    if m_cov !== nothing
+        # `m`'s covariance with the coefficients (a given prior on `[m; β]`)
+        cm = Diagonal(m_cov[mb.coef])
+        Ga = Ga .- Ui * Vi * b * cm
+        Gb = Gb .- Vi * Ui * a * cm
+    end
     gram = _projection_gram(H, ridge)
     P = gram \ Matrix(H')
     Z = Ga * mb.left'                                   # ⟨Z, dP⟩, (k × r)

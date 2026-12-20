@@ -146,6 +146,7 @@ export set_given_prior!, clear_given_prior!
 export observed_information_mul, observed_information_mul!, observed_information
 export mean_design, mean_summary, laplace_objective
 export fit_group, group_contrast, calibrate_summaries
+export prior_state, seed!
 
 # Monotonic rational-quadratic splines (the normalizing-flow layer of a
 # `SplineGaussianObservationModel`; usable on their own).
