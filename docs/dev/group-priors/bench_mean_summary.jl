@@ -8,16 +8,24 @@ coordinates) with a KernelMNPrior on A and a mean basis of `d - 1`
 network-block coefficients. `x0` and `P0` are held (`nuisance = (:b, :B, :Q)`):
 with fewer trials than `P0` has free entries its flat-prior maximiser is
 singular, which leaves the solves ill-conditioned (at k = 32 and 40 trials the
-information's CG did not reach 1e-6 in 200 iterations). Until S2 merges, `observed_information_mul` is the
-placeholder by central differences of the score: two E-steps per product. The
-tangent smoother's product is expected at about 1.2–2 E-steps, so the HVP
-column below is the quantity that carries over, and its time will change.
+information's CG did not reach 1e-6 in 200 iterations). The Hessian products
+are the tangent smoother's (`observed_information_mul`), counted by the
+summary itself (`diagnostics.hvps`), split between the polish (one direction at
+a time) and the information's solve (`d` columns, which run on threads).
 
-Run: julia -t <threads> --project=<an environment with StateSpaceDynamics>
+The extrapolation to the recovery size takes the products per summary at the
+largest k here (the polish's, and the solve's per column at d = 35) and the
+recovery-size times that bench_information.jl measured on one core: E-step,
+factorization (once per accepted step) and one product.
+
+Run: julia -t 1 --project=<an environment with StateSpaceDynamics>
      bench_mean_summary.jl [k ...]        (default: 8 16 32)
+BLAS runs on one thread.
 =#
 using StateSpaceDynamics, LinearAlgebra, Random, Printf
 const SSD = StateSpaceDynamics
+
+BLAS.set_num_threads(1)
 
 const KS = isempty(ARGS) ? [8, 16, 32] : parse.(Int, ARGS)
 const TSTEPS = 50
@@ -97,9 +105,6 @@ function setup(k; seed=1)
     return lds, ys, us
 end
 
-# E-step flops by the plan's count (§2): 10 k³ T + 17 k² N T (p ≈ k).
-estep_flops(k, N, T) = 10.0 * k^3 * T + 17.0 * k^2 * N * T
-
 println("threads: ", Threads.nthreads(), ", BLAS threads: ", BLAS.get_num_threads())
 println(
     "bins per trial: ",
@@ -108,14 +113,15 @@ println(
     join(["$(ntrials(k)) at k = $k" for k in KS], ", "),
 )
 @printf(
-    "%5s %4s %10s %10s %8s %8s %8s %10s %10s %10s\n",
+    "%5s %4s %10s %10s %10s %8s %10s %10s %10s %10s %10s\n",
     "k",
     "d",
     "E-step s",
     "HVP s",
-    "polish",
-    "CG(pol)",
-    "CG(I)",
+    "status",
+    "E-steps",
+    "HVP(pol)",
+    "HVP(I)",
     "max res",
     "total s",
     "HVPs"
@@ -131,54 +137,55 @@ for k in KS
     observed_information_mul(cache, v)
     t_hvp = @elapsed observed_information_mul(cache, v)
     t_total = @elapsed ms = mean_summary(
-        lds, ys; ux=us, nuisance=(:b, :B, :Q), polish=20, gtol=1e-6, rtol=1e-6
+        lds, ys; ux=us, nuisance=(:b, :B, :Q), gtol=1e-6, rtol=1e-6
     )
     trace = ms.diagnostics.polish
-    cg_polish = sum(t.cg for t in trace)
-    cg_info = sum(ms.diagnostics.cg_iterations)
+    hvps = ms.diagnostics.hvps
+    hvp_info = sum(ms.diagnostics.cg_iterations)
+    hvp_polish = hvps - hvp_info
+    # one E-step for the cache, and one per accepted step
+    esteps = 1 + count(t -> t.kind !== :final && t.accepted, trace)
     d = length(ms.theta)
-    hvps = cg_polish + length(trace) + cg_info
     @printf(
-        "%5d %4d %10.4f %10.4f %8d %8d %8d %10.1e %10.2f %10d\n",
+        "%5d %4d %10.4f %10.4f %10s %8d %10d %10d %10.1e %10.2f %10d\n",
         k,
         d,
         t_estep,
         t_hvp,
-        count(t -> t.kind !== :final, trace),
-        cg_polish,
-        cg_info,
+        ms.diagnostics.status,
+        esteps,
+        hvp_polish,
+        hvp_info,
         maximum(ms.diagnostics.cg_residuals),
         t_total,
         hvps
     )
-    converged = maximum(ms.diagnostics.cg_residuals) <= 1e-5
-    push!(rows, (; k, d, t_estep, t_hvp, cg_polish, cg_info, t_total, hvps, converged))
+    converged = ms.diagnostics.converged
+    push!(rows, (; k, d, t_estep, t_hvp, esteps, hvp_polish, hvp_info, t_total, converged))
 end
 
-# Extrapolation: the measured seconds per E-step flop and CG iterations per
-# column at the largest k whose solves converged, the recovery size, d = 35.
+# Extrapolation: the products of the largest k whose summary converged, at
+# d = 35, with the recovery-size times bench_information.jl measured (one core).
 good = filter(r -> r.converged, rows)
 isempty(good) && error("no size converged; nothing to extrapolate from")
 last_ = good[end]
-rate = last_.t_estep / estep_flops(last_.k, ntrials(last_.k), TSTEPS)
-iters_per_column = last_.cg_info / last_.d
+per_column = last_.hvp_info / last_.d
 println()
 println(
-    "extrapolation to 560 × 200 at d = 35, with this machine's rate at k = $(last_.k) ",
-    "($(round(1e-9 / rate; sigdigits=3)) GFLOP/s by the E-step count), ",
-    "$(round(iters_per_column; sigdigits=3)) CG iterations per column:",
+    "extrapolation to 560 × 200 at d = 35 with the products at k = $(last_.k): ",
+    "$(last_.hvp_polish) in the polish, $(round(per_column; sigdigits=3)) per column ",
+    "in the solve, $(last_.esteps) E-steps:",
 )
-for k in (64, 128, 256)
-    t_e = rate * estep_flops(k, 560, 200)
-    for (label, per_hvp) in
-        (("FD placeholder (2 E-steps)", 2.0), ("tangent (≈1.5 E-steps)", 1.5))
-        hvps = 35 * iters_per_column
-        @printf(
-            "  k = %3d: one E-step %.3g s; information solve %s: %.3g h on one core\n",
-            k,
-            t_e,
-            label,
-            hvps * per_hvp * t_e / 3600
-        )
-    end
+# k => (E-step, factorization, one product), seconds (bench_information.jl)
+measured = (64 => (0.63, 0.27, 0.45), 256 => (6.08, 2.54, 6.60))
+for (k, (t_e, t_f, t_h)) in measured
+    polish = last_.hvp_polish * t_h + last_.esteps * (t_e + t_f)
+    solve = 35 * per_column * t_h
+    @printf(
+        "  k = %3d: polish %.2g h (serial), solve %.2g h on one core (%.2g h on 16 threads)\n",
+        k,
+        polish / 3600,
+        solve / 3600,
+        solve / 16 / 3600
+    )
 end

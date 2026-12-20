@@ -357,26 +357,44 @@ end
     @test again.score == after.score
 end
 
-#= A learned loading with more latents than the emission's rank: under flat
-priors on `Q` and `x0` the objective has no mode inside the cone in `Q`, the
-polish follows `Q` towards singularity and stops, and the summary says so. With
-`Q` held the mode is interior. =#
-@testset "mean summaries: a latent the emission does not see" begin
+#= Latents the emission does not see. With more latents than the emission's
+rank, the default holds `Q` (under a flat prior the objective has no mode in
+it) and naming `:Q` is refused. An emission of full rank that barely sees a
+latent (a long fit with a latent ridge) can leave the objective without a mode
+too: the polish follows `Q` towards singularity, stops, and the summary says
+so; with `Q` held the mode is interior. =#
+@testset "mean summaries: latents the emission does not see" begin
     rng = StableRNG(63)
     lds = ms_model(rng; k=4, r=3, p=8, learned=true, smooth=false, latent_scale=0.5)
     ys, us = ms_data(rng, lds)
     fit!(lds, ys; ux=us, max_iter=20, progress=false)
     ms_normalize!(lds, ys, us)
-    ms = @test_logs (:warn, r"heading for singularity") match_mode = :any mean_summary(
-        lds, ys; ux=us
+    cache = information_cache(lds, ys; ux=us)
+    @test SSD._emission_rank(cache) == 3
+    ms = @test_logs mean_summary(lds, ys; ux=us)
+    @test ms.diagnostics.held == [:Q, :P0]
+    @test ms.diagnostics.converged
+    @test ms.parameters.Q == lds.state_model.Q
+    @test_throws ArgumentError mean_summary(lds, ys; ux=us, nuisance=(:b, :B, :Q, :x0))
+    (; F) = mean_design(lds.state_model.A_prior)
+    U, V = SSD._mn_covariances(lds.state_model.A_prior)
+    @test laplace_objective(cache, F, U, V, ms.theta) ≈ ms.objective rtol = 1e-8
+
+    rng = StableRNG(63)
+    full = ms_model(rng; k=4, r=4, p=8, learned=true, smooth=false, latent_scale=0.5)
+    ys, us = ms_data(rng, full)
+    fit!(full, ys; ux=us, max_iter=200, progress=false)
+    ms_normalize!(full, ys, us)
+    @test SSD._emission_rank(information_cache(full, ys; ux=us)) == 4
+    stuck = @test_logs (:warn, r"heading for singularity") match_mode = :any mean_summary(
+        full, ys; ux=us
     )
-    @test !ms.diagnostics.converged
-    @test ms.diagnostics.status === :boundary
-    @test occursin("not converged", sprint(show, ms))
-    held = @test_logs mean_summary(lds, ys; ux=us, nuisance=(:b, :B, :x0))
+    @test !stuck.diagnostics.converged
+    @test stuck.diagnostics.status === :boundary
+    @test occursin("not converged", sprint(show, stuck))
+    held = @test_logs mean_summary(full, ys; ux=us, nuisance=(:b, :B, :x0))
     @test held.diagnostics.converged
     @test held.diagnostics.held == [:Q, :P0]
-    @test held.parameters.Q == lds.state_model.Q
 end
 
 @testset "mean summaries: the projection and what is refused" begin

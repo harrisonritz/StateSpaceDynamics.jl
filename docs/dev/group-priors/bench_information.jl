@@ -5,7 +5,7 @@ smoother, `observed_information_mul`) against one exact E-step
 
 Run from the repository with an environment that develops it, e.g.
 
-    julia -t 1 --project=<env> docs/dev/group-priors/bench_information.jl [k N T p]
+    julia -t 1 --project=<env> docs/dev/group-priors/bench_information.jl k N T p
 
 BLAS runs on one thread. Each size is run twice and the second run timed.
 
@@ -74,7 +74,9 @@ function report(k, N, T, p)
     return r
 end
 
-if !isempty(ARGS)
+# Run as a script with the four sizes; included, it only defines `report`.
+if abspath(PROGRAM_FILE) == @__FILE__
+    length(ARGS) == 4 || error("usage: bench_information.jl k N T p")
     k, N, T, p = parse.(Int, ARGS)
     report(k, N, T, p)
 end

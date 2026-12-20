@@ -61,8 +61,12 @@ cache = information_cache(lds, y; ux, u0)      # one exact E-step, its own buffe
 marginal_nll(cache)
 marginal_score(cache; blocks=(:A, :b, :B, :Q, :x0, :B0, :P0), per_trial=false)
 observed_information_mul!(out, cache, v)       # v: a joint direction over those blocks
-complete_information(cache)                    # factors, for preconditioning
+observed_information_mul(cache, vs)            # several directions, on threads
+observed_information(cache; blocks)            # dense, one product per coordinate (checks)
 ```
+
+The complete-data precision that preconditions §3's solves is internal to
+`src/stats/mean_information.jl` (`_complete_precision`).
 
 **The plug-in model.** The cache builds a plain Gaussian emission with
 `C = ΦĤ` and a copy of the state model with `A_prior = nothing`. This strips
@@ -118,16 +122,31 @@ sandwich.
   `D_v ∇_Q ℓ = ½ (Ω̇ S Ω + Ω Ṡ Ω + Ω S Ω̇ − N Ω̇)`.
 
 The prototype checked the `δA` tangent (with `B`, `Q`, `C`, `R`, `m1`, `P1`
-held and no `b`) to 1e-15. The `Q`, `b`, `B`, initial-state and mixed
-directions are unchecked until V0. `Q` is parameterised by its symmetric
+held and no `b`) to 1e-15. With S2, V0 checks every block and mixed directions
+(`B0`, ragged trials, `R` blocks, one trial, `k = 1`) against ForwardDiff of a
+dense reference, to about 1e-15. `Q` is parameterised by its symmetric
 entries.
 
-**Cost** *(flop counts, to check)*: an E-step is about `10k³T + 17k²NT`, one
-HVP about `21k³T + 20k²NT`. That is 1.2–1.4 E-steps at the recovery size;
-the prototype measured about 2 smoother passes at 20 trials. A central
-difference costs 2 E-steps, so the gain is mainly exactness and no step
-size. The `k³T` part is shared by the trials of one length. Threads take
-blocks of directions, each with its own buffers, BLAS on one thread.
+**Cost.** Measured at the recovery size on one core (`bench_information.jl`,
+560 trials × 200 bins): one HVP is 0.72 E-steps at `k = 64` (0.45 s) and
+1.09 at `k = 256` (6.6 s), plus a factorization once per cache (0.27 s and
+2.5 s). The flop counts had predicted 1.2–1.4. The `k³T` part is shared by
+the trials of one length. Threads take one direction each, BLAS on one
+thread. Each product allocates its temporaries afresh (about 25 `k²L` numbers
+per trial length and 16 `kNL` per 64-trial chunk, about 6 GB per product at
+`k = 256`); no GC time was measured on one thread (§11).
+
+**Accuracy.** The `Q` and `P0` parts multiply expected scatters by up to three
+factors of `Q⁻¹` (`P0⁻¹`). Along a direction where `Q` is small they are small
+differences of large terms, so their relative error grows like `eps · cond³`:
+about 1e-6 at a condition number of 1e4 and of order one at 1e6 (review of
+S2, against a BigFloat reference; the score's `Q` and `P0` blocks degrade
+more slowly). The error is in these formulas, not in the E-step.
+`observed_information` returns the products' asymmetry and the condition
+numbers, and it and `mean_summary` warn above 1e4. Fits from `fit!` reached
+condition numbers of a few hundred in the review; held or prior-driven `Q`, warm
+starts and gauge transforms can go further. The disturbance-smoother form
+removes the inverses (§11).
 
 **Pitfalls**: the batched mean pass is off with `B0`; the Gaussian smoother
 has no missing-data mask; symmetrise `Σ̇` as `Σ` is.
@@ -137,9 +156,11 @@ has no missing-data mask; symmetrise `Σ̇` as `Σ` is.
 New file `src/stats/mean_information.jl`.
 
 ```
-F = mean_design(kp::KernelMNPrior)              # d columns, names ["m"; coefficient names]
-summary = mean_summary(cache, F, U, V; nuisance=(:b, :B, :Q, :x0, :B0, :P0),
-                       centre=θ̃, polish=3, rtol=1e-6) -> MeanSummary
+(; F, names) = mean_design(kp::KernelMNPrior)   # d columns, names ["m"; coefficient names]
+summary = mean_summary(cache, F, U, V; centre=θ̃, nuisance=nothing, polish=50,
+                       em=10, gtol=1e-6, rtol=1e-6, maxiter=200) -> MeanSummary
+mean_summary(lds, y; ux, ...)                    # F, U, V, θ̃ from the fit's KernelMNPrior
+laplace_objective(cache, F, U, V, θ; ...)        # the polished objective at another θ
 ```
 
 `F[:, 1] = vec I` when `mean = :identity` (no `m` column for `:zero`), and
@@ -165,10 +186,35 @@ natural   r = I θ̃ + a
   constant, the group evidence compares group designs on fixed summaries only,
   not cells or re-expansions.
 - **Polish.** A VB fixed point is not a stationary point of the plug-in
-  objective, because the `Δ` terms move the moments. Take 2–5 Newton steps on
-  `(A, ψ)` first, trust-region CG (Steihaug) with the HVP. The Hessian can be
+  objective, because the `Δ` terms move the moments. The Hessian can be
   indefinite away from the mode: in the prototype at SNR 0.28 its smallest
-  eigenvalue was −100 against a largest of 8.4e3.
+  eigenvalue was −100 against a largest of 8.4e3. As built (S3): up to `em`
+  ECM steps (closed-form updates under the exact posterior, monotone, robust
+  far from the mode), then trust-region Newton (Steihaug–Toint CG with the
+  HVP, preconditioned by the complete-data precision; an ECM step stands in
+  for a rejected step), up to `polish` steps, a cap. It stops at an interior
+  step whose Newton decrement `√(gᵀH⁻¹g)` is below `gtol`, or whose predicted
+  decrease is at round-off. The fits in V4 took 16–17 E-steps and about 50
+  products. `diagnostics.status` says how it ended and `converged` whether
+  the summary can be used (the polish converged and every solve column
+  reached `rtol` without a breakdown); `mean_summary` warns otherwise.
+- **Which blocks are profiled.** `nuisance` names them; `b` and `B` always
+  are. The default holds `P0` (its flat-prior maximiser is singular with fewer
+  trials than its `k(k+1)/2` entries, which every realistic fit has) and
+  profiles `Q` and `x0`/`B0`, except that `Q` is held when the emission's
+  rank is below `k`. **A latent the emission does not see leaves the
+  objective without a mode in `Q`**: under the flat prior, the polish drives
+  `Q`'s part on it to zero (review of S3; every case with `k > r` tried, and
+  full-rank emissions with a column the loading's prior shrank). The polish
+  stops when a profiled `Q` or `P0` heads for singularity (`status =
+  :boundary`), and naming `:Q` for an emission of rank below `k` is an
+  error. This matters for the first study: at `k = 256` the recovery
+  emissions have `r = 102`, so `C = ΦĤ` has rank 102 and `Q` is held, and the
+  summaries are conditional on `Q̂`. Profiling `B` and `Q` lowered the
+  information by a median 1.4–1.7× in the prototype (at `k ≤ r`). Open: the
+  user's choice between holding `Q`, a weak proper prior on `Q` (and `x0`)
+  centred at the fit, profiling `Q` only where the likelihood has curvature,
+  or `k ≤ r` for pooled studies.
 - **Solve.** One block PCG for all `d` right-hand sides of
   `(H_joint + Π_joint) X = [Π F; 0]`. Preconditioner: the complete-data
   precision with `b` and `B` eliminated exactly. The `A` block,
@@ -195,12 +241,15 @@ natural   r = I θ̃ + a
   data term and the subject's own nuisance and deviation priors, never a group
   prior. `laplace_objective(cache, F, U, V, θ)` evaluates the objective at
   another `θ`, re-polishing, for dynameg's trust ratio and for V4.
-- **Cost** with `d = 35` and 25 iterations (875 HVPs) on 16 threads, assuming
-  20 GFLOP/s per thread and linear scaling *(flop estimate)*: about 0.5 min
-  at `k = 64`, 2 min at 128 and 10 min at 256 on the recovery size (560
-  trials × 200 bins). Add 10–20 % for the polish. At the prototype's
-  unoptimised rate (about 5 GFLOP/s), or with 100 iterations, times are about
-  4× longer. Audvis-sized data (187 × 71) is about 5–7× cheaper.
+- **Cost** (V4, `bench_mean_summary.jl`): at `k ≤ 64` (fixed basis, `x0` and
+  `P0` held) a summary took 16–17 E-steps and 36–54 products in the polish,
+  and 22–30 CG iterations per column in the solve. With the products'
+  measured times at the recovery size, at `k = 256` and `d = 35`: the polish
+  about 8 min (serial: one direction at a time), the solve 1.8 h on one core,
+  about 7 min on 16 threads (one column per thread, assuming linear scaling).
+  So about 15 min a subject on 16 threads. The counts come from small models
+  and may differ at `k = 256` with a learned loading. Audvis-sized data
+  (187 × 71) is about 5–7× cheaper.
 
 ## 4. The group solver
 
@@ -299,37 +348,51 @@ cross-check.
 
 ## 7. Tests
 
-- [~] **V0** (`test/LinearDynamicalSystems/MarginalInformation.jl`; the NLL
-  and score parts done with S1, the HVP parts wait for S2): a small
+- [x] **V0** (`test/LinearDynamicalSystems/MarginalInformation.jl` for the
+  NLL and score, with S1; `ObservedInformation.jl` for the HVP, with S2): a small
   generic dense reference for `J`, `h`, `c` (from `prototype/lds.jl`). NLL
   against `loglikelihood` and the reference; score and HVP for every block,
   mixed blocks included, against ForwardDiff of the reference; trials of
-  different length, `B0`, stripping `Δ`.
+  different length, `B0`, stripping `Δ`. With S2's review: `Q` and `P0` at a
+  condition number of 2e4 against the reference, with the warning.
 - [ ] **V1** (`test/Group/FitGroup.jl`): `fit_group` on synthetic Gaussian
   summaries against the brute-force restricted likelihood: `Ω = 0`, a large
   `Ω`, one outlying subject, covariates, an indefinite `I_s`, interval
   coverage, REML against ML, the cavity against an explicit refit without
   `s`. Exactly quadratic subjects: re-expanding reproduces the first pool to
   rounding.
-- [ ] **V2** (`test/Group/MeanSummary.jl`): the PCG summary against a dense
+- [~] **V2** (`test/LinearDynamicalSystems/MeanInformation.jl`): the PCG summary against a dense
   `F'ΠF − F'Π(K + Π)⁻¹ΠF` at `k ≤ 8`, and against a dense Laplace that
   includes the log-determinant term; unchanged under a random `T` applied with
   `transform_latents!` (with `Λ_D` carried); unchanged when `MNMeanBasis`'s `sd`
   or `tau` change at a fixed point. The given-prior variant goes with §6's
-  tests.
-- [ ] **V3** (a script in `docs/dev/group-priors/`, not CI): at `k = 8–16`,
+  tests. (2026-12-20: done at `k = 3` against ForwardDiff's Schur complement,
+  every block profiled and with `x0`, `P0` held; the gauge test with a learned
+  loading at `latent_scale = 0`; `sd` and `tau`; the trust ratio of
+  `laplace_objective`; convergence, held blocks, ECM steps and latents the
+  emission does not see. Open: the dense Laplace with the log-determinant
+  term, and the gauge test with `Λ_D > 0` carried.)
+- [x] **V3** (a script in `docs/dev/group-priors/`, not CI): at `k = 8–16`,
   compare the summary conditional on `Ĥ` with a Laplace over
   `(A, H, b, B, Q)` on a gauge slice: the moment-gauge constraint, or `Q`'s
   scale held as the prototype held `Q = I`. Without a slice the joint density
   has no mode along `T = cI` (the `H` prior is not pushed forward), so the
   Laplace does not exist. Report the slice used. This sizes the one
-  approximation of §3 that is not checked elsewhere.
-- [ ] **V4** (a benchmark script, not CI): at `k = 256` on recovery-sized
+  approximation of §3 that is not checked elsewhere. (2026-12-20,
+  `v3_conditional_H.jl`, at `k = 2, 3` with `r = 4` on the slice `Q = I`: see
+  §9. `mean_summary` with `Q` held matches the dense conditional Laplace at
+  `Ĥ` to 5e-10. The fit whose loading prior shrank a latent (k = 3, seed 2,
+  SNR 1) has no mode and is skipped. Larger `k` needs the dense Newton over
+  `H`, beyond what the script affords.)
+- [~] **V4** (a benchmark script, not CI): at `k = 256` on recovery-sized
   data (560 trials × 200 bins, the user's target size), where V2's dense
   checks are impossible:
   wall time and PCG iterations of `mean_summary`, and its score against
   central differences of the re-polished Laplace objective along a few `θ`
-  directions.
+  directions. (2026-12-20: `bench_mean_summary.jl` at `k ≤ 64` and 50 bins,
+  extrapolated with the products' measured times (§3, Cost). Open: a run at
+  `k = 256` on recovery-sized data, and the central differences there; the
+  tests check the trust ratio at `k = 3`.)
 - [~] **V5** (`test/KernelPrior/WeightInformation.jl`; the complete-data
   tier done with S6): the complete-data tier of
   `weight_summary` against a dense type-II likelihood at small `r`, `k`; the
@@ -356,7 +419,11 @@ cross-check.
 
 ## 9. Known approximations
 
-- **The summary is conditional on `Ĥ`.** In the prototype (`C = ΦH`, a
+- **The summary is conditional on `Ĥ`.** V3 (on the slice `Q = I`, `k = 2, 3`,
+  `r = 4`): holding `H` overstates the information about `θ` by at most 1.03×
+  (in the worst direction) at a signal-to-noise ratio per channel of 0.9–1.4,
+  and by 1.12–1.13× at `k = 3` and 1.8× at `k = 2` at 0.17–0.4; the variance
+  ratio per coefficient is at most 1.8×. Earlier, in the prototype (`C = ΦH`, a
   zero-mean prior on `H`, `Q` held at `I`, so only rotations were gauge),
   holding `H` overstated the information for `vec A` on the six informed
   directions by up to 38× at SNR 22 and 1439× at SNR 2.2. Most of that lies
@@ -372,6 +439,8 @@ cross-check.
   re-expansions for that reason).
 - **`ψ` is profiled, not integrated**, and the log-determinant's dependence
   on `θ` is dropped (§3).
+- **`P0` is held, and `Q` too when `k` exceeds the emission's rank** (§3): the
+  summary is then conditional on them, so more confident than a profiled one.
 - **The refit prior is a mean-field cavity** (§4).
 - **Covariance weights** (§10): one-sided likelihoods for weakly seen
   parcels; the complete-data tier ignores the latents' uncertainty until the
@@ -502,6 +571,14 @@ prior, and `_update_tree!` skips given types.
   input design.
 - Pooling the entries of `Q` and `B` (needs an aligned frame); their kernel
   weights are §10's.
+- The `Q` and `P0` parts of the score and the HVP in disturbance-smoother form
+  (de Jong 1989; Koopman & Shephard 1992): `∇_Q ℓ = ½ Σ_t (r_t r_t' − N_t)`,
+  `∇_P0 ℓ = ½ Σ_n (r_0 r_0' − N_0)`, with tangents from the backward
+  information recursion, so no `Q⁻¹` or `P0⁻¹` multiplies a difference of
+  second moments (§2, Accuracy).
+- Per-task workspaces for the HVP (the products, symmetrising in place, chunk
+  buffers reused across steps, buckets and directions), if a 16-thread
+  profile of `mean_summary` shows GC time.
 
 ## 12. Milestones
 
@@ -513,10 +590,15 @@ developed together on one core (the user's choice). Two tracks share S4:
   `marginal_score` (default `blocks`: every block the model has),
   `transform_latents!` (refuses a masked loading); tests against ForwardDiff
   of a dense reference in `test/LinearDynamicalSystems/MarginalInformation.jl`.)
-- [ ] S2. Joint HVP over `(A, b, B, Q, x0, B0, P0)`; V0 for it; HVP timing at
-  `k = 64` and 256.
-- [ ] S3. `mean_design`, `mean_summary` (polish, block PCG, the objective
-  value and `laplace_objective`); V2; V3; V4.
+- [x] S2. Joint HVP over `(A, b, B, Q, x0, B0, P0)`; V0 for it; HVP timing at
+  `k = 64` and 256. (2026-12-20: `observed_information_mul` (one direction,
+  in place, or several on threads), `observed_information` (dense, with its
+  asymmetry and the condition numbers of `Q` and `P0`); tests in
+  `test/LinearDynamicalSystems/ObservedInformation.jl`; `bench_information.jl`.)
+- [~] S3. `mean_design`, `mean_summary` (polish, block PCG, the objective
+  value and `laplace_objective`); V2; V3; V4. (2026-12-20: built and tested;
+  V3 done, V2 and V4 in part (§7). Open: what to do with `Q` when `k`
+  exceeds the emission's rank (§3).)
 - [ ] S4. `fit_group` (one or several variance components, Student-t,
   REML), `calibrate_summaries`; V1.
 - [ ] S5. The given block on `[m; β]` and `seed!`; V6.
@@ -590,3 +672,14 @@ existing dynameg fit holds or means, dynameg bumps `CONSTRAINED_VERSION`.
   the state's kernel priors there are in latent coordinates. A given prior
   lives in a new `KernelPrior` field and replaces the type's tree prior
   wherever the weights' Gaussian is formed; that tree is then held.
+- 2026-12-20: S2 and S3 implemented, then reviewed. The polish is ECM steps,
+  then trust-region Newton, stopping on the Newton decrement, with a status
+  and a `converged` flag; the information's solve flags breakdowns. `P0` is
+  held by default (its flat-prior maximiser is singular with realistic trial
+  counts). The review found that a latent the emission does not see leaves the
+  objective without a mode in `Q`: `Q` is held by default when the emission's
+  rank is below `k`, naming it then is an error, and the polish stops when a
+  profiled `Q` or `P0` heads for singularity. At the first study's `k = 256`
+  with `r = 102` this holds `Q`; left to the user (§3). The `Q` and `P0` blocks
+  of the information lose accuracy as `eps · cond³`: warned above 1e4, the
+  disturbance-smoother form later (§11). V3 measured holding `Ĥ` (§9).

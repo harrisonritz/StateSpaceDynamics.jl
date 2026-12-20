@@ -1,28 +1,52 @@
-k=2 r=4 rscale=1 (signal/noise per channel ≈ 1.40): full mode |∇| = 8.9e-11
+k=2 r=4 seed=1 rscale=1: singular values of C = ΦĤ [2.18, 1.08]
+  signal/noise per channel ≈ 1.40; |∇| at the full mode 8.9e-11, at Ĥ 5.9e-14
   names:                 ["m", "pair12", "from1to3"]
   I_full diag:           [7.479, 1.103, 0.5263]
   I_cond diag (H held):  [7.482, 1.104, 0.5266]
-  mean_summary diag:     [7.48, 1.103, 0.5269]
+  I_cond at Ĥ diag:      [7.481, 1.103, 0.527]
+  mean_summary diag:     [7.481, 1.103, 0.527]
+  mean_summary against I_cond at Ĥ: relative error 6.0e-12 (floor, 39 Hessian products)
   eig(I_cond, I_full):   [1.0, 1.0, 1.025]
   variance ratio (full/cond) per coefficient: [1.001, 1.024, 1.024]
-k=3 r=4 rscale=1 (signal/noise per channel ≈ 1.07): full mode |∇| = 1.5e-02
+k=3 r=4 seed=1 rscale=1: singular values of C = ΦĤ [1.51, 1.25, 0.675]
+  signal/noise per channel ≈ 0.89; |∇| at the full mode 1.2e-07, at Ĥ 8.3e-12
   names:                 ["m", "pair12", "from1to3"]
-  I_full diag:           [19.32, 4.485, 3.957]
-  I_cond diag (H held):  [19.35, 4.527, 3.994]
-  mean_summary diag:     [18.8, 3.759, 1.682]
-  eig(I_cond, I_full):   [1.001, 1.007, 1.01]
-  variance ratio (full/cond) per coefficient: [1.001, 1.007, 1.007]
-k=2 r=4 rscale=10 (signal/noise per channel ≈ 0.27): full mode |∇| = 1.1e-13
+  I_full diag:           [33.69, 13.93, 6.219]
+  I_cond diag (H held):  [33.76, 14.01, 6.262]
+  I_cond at Ĥ diag:      [33.75, 14.01, 6.246]
+  mean_summary diag:     [33.75, 14.01, 6.246]
+  mean_summary against I_cond at Ĥ: relative error 4.0e-11 (floor, 68 Hessian products)
+  eig(I_cond, I_full):   [1.001, 1.004, 1.009]
+  variance ratio (full/cond) per coefficient: [1.001, 1.004, 1.007]
+k=3 r=4 seed=2 rscale=1: singular values of C = ΦĤ [2.45, 1.55, 0.000796]
+  skipped: the dense Newton stopped at |∇| = 1.5e-02, not at a mode
+k=2 r=4 seed=1 rscale=10: singular values of C = ΦĤ [2.77, 1.48]
+  signal/noise per channel ≈ 0.27; |∇| at the full mode 1.1e-13, at Ĥ 6.6e-14
   names:                 ["m", "pair12", "from1to3"]
   I_full diag:           [10.55, 1.4, 0.7781]
   I_cond diag (H held):  [10.61, 1.419, 0.7833]
-  mean_summary diag:     [10.57, 1.396, 0.7815]
+  I_cond at Ĥ diag:      [10.61, 1.401, 0.7836]
+  mean_summary diag:     [10.61, 1.401, 0.7836]
+  mean_summary against I_cond at Ĥ: relative error 4.4e-10 (floor, 51 Hessian products)
   eig(I_cond, I_full):   [1.003, 1.006, 1.806]
   variance ratio (full/cond) per coefficient: [1.005, 1.796, 1.777]
-k=3 r=4 rscale=10 (signal/noise per channel ≈ 0.40): full mode |∇| = 3.1e-13
+k=3 r=4 seed=1 rscale=10: singular values of C = ΦĤ [2.03, 1.44, 1.09]
+  signal/noise per channel ≈ 0.17; |∇| at the full mode 1.5e-12, at Ĥ 2.5e-10
+  names:                 ["m", "pair12", "from1to3"]
+  I_full diag:           [34.7, 11.88, 4.418]
+  I_cond diag (H held):  [35.29, 12.66, 4.804]
+  I_cond at Ĥ diag:      [35.18, 12.47, 4.666]
+  mean_summary diag:     [35.18, 12.47, 4.666]
+  mean_summary against I_cond at Ĥ: relative error 5.4e-10 (floor, 101 Hessian products)
+  eig(I_cond, I_full):   [1.004, 1.039, 1.119]
+  variance ratio (full/cond) per coefficient: [1.006, 1.049, 1.09]
+k=3 r=4 seed=2 rscale=10: singular values of C = ΦĤ [3.38, 2.29, 0.349]
+  signal/noise per channel ≈ 0.40; |∇| at the full mode 3.1e-13, at Ĥ 9.3e-14
   names:                 ["m", "pair12", "from1to3"]
   I_full diag:           [34.31, 7.73, 5.94]
   I_cond diag (H held):  [35.92, 8.101, 6.464]
-  mean_summary diag:     [35.27, 7.757, 6.085]
+  I_cond at Ĥ diag:      [35.7, 7.852, 6.217]
+  mean_summary diag:     [35.7, 7.852, 6.217]
+  mean_summary against I_cond at Ĥ: relative error 2.0e-10 (floor, 166 Hessian products)
   eig(I_cond, I_full):   [1.019, 1.032, 1.132]
   variance ratio (full/cond) per coefficient: [1.064, 1.049, 1.053]

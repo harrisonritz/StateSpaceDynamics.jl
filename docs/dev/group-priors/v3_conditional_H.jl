@@ -20,7 +20,14 @@ information about θ is the Schur complement onto θ of g's Hessian over (θ, z)
 
 Without the slice the objective has no mode: the prior on H is not pushed
 forward when the latents are rescaled, so stretching them lowers g without end.
-Also reported: `mean_summary` itself (H at the fit's Ĥ, Q profiled).
+
+Also reported: `mean_summary` itself, with H at the fit's Ĥ, Q held at I (the
+slice) and P0 profiled, against the same Schur complement with H held at Ĥ
+(`I_cond at Ĥ`), which it should equal. A case is skipped when the dense
+Newton does not reach a mode (`|∇| > 1e-6`) or the summary does not converge:
+when the prior on H shrinks a column of the loading, a latent is barely seen,
+and the flat priors on x0 and P0 leave the objective without an interior mode
+(the third case, k = 3 with seed 2, at rscale = 1).
 
 Run: julia --project=<an environment with StateSpaceDynamics, ForwardDiff>
      v3_conditional_H.jl [rscale ...]       (default: 1 10; R = rscale × 0.5 I)
@@ -203,6 +210,15 @@ function run_case(; k, r, p=8, mx=1, rscale, seed)
     θ̃ = SSD._mean_centre(kp)
     nθ = length(θ̃)
     H0 = SSD._loading_coefficients(om)
+    sv = svdvals(Φ * H0)
+    @printf(
+        "k=%d r=%d seed=%d rscale=%g: singular values of C = ΦĤ %s\n",
+        k,
+        r,
+        seed,
+        rscale,
+        string(round.(sv; sigdigits=3))
+    )
     # the dense terms match the package's at the fitted loading
     F0, U0, V0 = prior_terms(H0, kp)
     @assert F0 ≈ mean_design(kp).F
@@ -228,6 +244,10 @@ function run_case(; k, r, p=8, mx=1, rscale, seed)
     end
     z0 = vcat(vec(sm.A), vec(H0), sm.b, vec(sm.B), sm.x0, vech(sm.P0))
     z_full, g_end = newton(z -> g_full(θ̃, z), z0)
+    if g_end > 1e-6
+        @printf("  skipped: the dense Newton stopped at |∇| = %.1e, not at a mode\n", g_end)
+        return nothing
+    end
     H_full = reshape(part(z_full, 2), r, k)
     Hm = ForwardDiff.hessian(w -> g_full(w[1:nθ], w[(nθ + 1):end]), vcat(θ̃, z_full))
     I_full = schur_onto_first(Hm, nθ)
@@ -242,24 +262,44 @@ function run_case(; k, r, p=8, mx=1, rscale, seed)
     Hc = ForwardDiff.hessian(w -> g_cond(w[1:nθ], w[(nθ + 1):end]), vcat(θ̃, z_full[keep]))
     I_cond = schur_onto_first(Hc, nθ)
 
-    ms = mean_summary(lds, ys; ux=us, polish=40, gtol=1e-8, rtol=1e-10)
+    # conditional on the fit's Ĥ: what mean_summary computes with Q held
+    function g_hat(θ, zc)
+        z = convert(Vector{eltype(zc)}, z0)
+        z[keep] = zc
+        return g_full(θ, z)
+    end
+    z_hat, g_hat_end = newton(zc -> g_hat(θ̃, zc), z0[keep])
+    Hh = ForwardDiff.hessian(w -> g_hat(w[1:nθ], w[(nθ + 1):end]), vcat(θ̃, z_hat))
+    I_hat = schur_onto_first(Hh, nθ)
+    ms = mean_summary(
+        lds, ys; ux=us, nuisance=(:b, :B, :x0, :P0), polish=40, gtol=1e-8, rtol=1e-10
+    )
+    if !ms.diagnostics.converged
+        println("  skipped: mean_summary did not converge ($(ms.diagnostics.status))")
+        return nothing
+    end
 
     snr = let C = Φ * H_full
         tr(C * C') / tr(R)
     end
     ratios = sort(real.(eigvals(I_cond, Symmetric(I_full))))
     @printf(
-        "k=%d r=%d rscale=%g (signal/noise per channel ≈ %.2f): full mode |∇| = %.1e\n",
-        k,
-        r,
-        rscale,
+        "  signal/noise per channel ≈ %.2f; |∇| at the full mode %.1e, at Ĥ %.1e\n",
         snr,
-        g_end
+        g_end,
+        g_hat_end
     )
     println("  names:                 ", ms.names)
     println("  I_full diag:           ", round.(diag(I_full); sigdigits=4))
     println("  I_cond diag (H held):  ", round.(diag(I_cond); sigdigits=4))
+    println("  I_cond at Ĥ diag:      ", round.(diag(I_hat); sigdigits=4))
     println("  mean_summary diag:     ", round.(diag(ms.information); sigdigits=4))
+    @printf(
+        "  mean_summary against I_cond at Ĥ: relative error %.1e (%s, %d Hessian products)\n",
+        norm(ms.information - I_hat) / norm(I_hat),
+        ms.diagnostics.status,
+        ms.diagnostics.hvps
+    )
     println("  eig(I_cond, I_full):   ", round.(ratios; sigdigits=4))
     println(
         "  variance ratio (full/cond) per coefficient: ",
@@ -268,6 +308,6 @@ function run_case(; k, r, p=8, mx=1, rscale, seed)
     return (; I_full, I_cond, ms, ratios)
 end
 
-for rscale in RSCALES, (k, r, seed) in ((2, 4, 1), (3, 4, 2))
+for rscale in RSCALES, (k, r, seed) in ((2, 4, 1), (3, 4, 1), (3, 4, 2))
     run_case(; k, r, rscale, seed)
 end

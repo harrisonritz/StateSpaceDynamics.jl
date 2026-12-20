@@ -102,8 +102,36 @@ more trials than its `k(k + 1)/2` free entries, which no realistic fit has
 alone: holding the initial state's mean and covariance together, with `B` and
 `Q` held, changed the information's eigenvalues by 4 to 14 % at most; with `B`
 and `Q` profiled, profiling the initial state too about doubled the largest
-change at SNR 0.7 (prototype/README.md). Profiling `x0` keeps most of that. =#
+change at SNR 0.7 (prototype/README.md). =#
 const _DEFAULT_NUISANCE = (:b, :B, :Q, :x0, :B0)
+
+#= The emission's numerical rank. Below the number of latents some latents are
+unseen, and under a flat prior on `Q` the objective has no mode: the polish
+drives `Q`'s part on them to zero (`_at_boundary`). =#
+function _emission_rank(cache::MarginalCache)
+    σ = svdvals(Matrix(cache.lds.obs_model.C))
+    isempty(σ) && return 0
+    return count(>(maximum(size(cache.lds.obs_model.C)) * eps(eltype(σ)) * σ[1]), σ)
+end
+
+#= The blocks to profile: those named, or by default (`nothing`) every block but
+`P0`, and `Q` only when the emission's rank is the number of latents. Naming
+`Q` for an emission of lower rank is refused. =#
+function _resolve_nuisance(cache::MarginalCache, nuisance)
+    k, rank_ = cache.lds.latent_dim, _emission_rank(cache)
+    if nuisance === nothing
+        rank_ < k || return _DEFAULT_NUISANCE
+        return Tuple(b for b in _DEFAULT_NUISANCE if b !== :Q)
+    end
+    (rank_ < k && :Q in Tuple(Symbol(b) for b in nuisance)) && throw(
+        ArgumentError(
+            "the emission has rank $rank_, below the $k latents: with Q profiled under a " *
+            "flat prior the objective has no mode (Q's part on the latents the emission " *
+            "does not see goes to zero); leave :Q out of `nuisance`",
+        ),
+    )
+    return nuisance
+end
 
 function _held_blocks(nuisance)
     names = Tuple(Symbol(b) for b in nuisance)
@@ -769,9 +797,8 @@ function Base.show(io::IO, ms::MeanSummary)
 end
 
 """
-    mean_summary(cache, F, U, V; centre, nuisance=(:b, :B, :Q, :x0, :B0),
-                 polish=50, em=10, gtol=1e-6, rtol=1e-6, maxiter=200,
-                 names=nothing) -> MeanSummary
+    mean_summary(cache, F, U, V; centre, nuisance=nothing, polish=50, em=10,
+                 gtol=1e-6, rtol=1e-6, maxiter=200, names=nothing) -> MeanSummary
     mean_summary(lds, y; ux0=nothing, ux=nothing, uy=nothing, centre=nothing,
                  kwargs...) -> MeanSummary
 
@@ -803,18 +830,24 @@ priors) profiled out:
 
 `nuisance` names the blocks of `ψ` that are profiled; `Q`, `x0`/`B0` and
 `P0` may be left out of it, and are then held at the cache's values (the
-summary is conditional on them; `b` and `B` are always profiled). By default
-`P0` is held: with fewer trials than its `k(k + 1)/2` free entries, its
-maximiser under the flat prior is singular, which makes the polish and the
-solves ill-conditioned, and realistic fits have far fewer trials than that.
-Name `:P0` to profile it when the trials allow.
+summary is conditional on them; `b` and `B` are always profiled;
+`diagnostics.held` lists the blocks held). The default (`nothing`) profiles
+`b`, `B`, `Q` and `x0`/`B0`, and holds:
+- `P0`: with fewer trials than its `k(k + 1)/2` free entries, its maximiser
+  under the flat prior is singular, which makes the polish and the solves
+  ill-conditioned, and realistic fits have far fewer trials than that. Name
+  `:P0` to profile it when the trials allow;
+- `Q` too when the emission's rank is below the number of latents (a learned
+  loading `C = ΦĤ` with more latents than the basis has columns): some
+  latents are then unseen, and under a flat prior the objective has no mode in
+  `Q`, whose part on them the polish would drive to zero. Naming `:Q` for such
+  an emission is an error.
 
 Check `diagnostics.converged` before using a summary; a warning is given when
-it is false. The objective has no mode inside the positive definite cone when
-the emission barely sees a latent (a learned loading with more latents than
-the emission's rank, or a column the prior on the loading shrank): with flat
-priors on `Q` and `x0` the polish then drives `Q` towards singularity in that
-direction, and stops with `status = :boundary`. Hold `Q` (and `x0`) for such
+it is false. An emission of full rank that barely sees a latent (a column the
+prior on the loading shrank) can leave the objective without a mode in the
+same way: the polish then stops with `status = :boundary` when a profiled `Q`
+or `P0` heads for singularity. Hold `Q` (leave it out of `nuisance`) for such
 fits. A warning is also given when a profiled `Q` or `P0` has a condition
 number above 1e4 at the polished point, where the information loses accuracy
 (see [`observed_information_mul`](@ref)).
@@ -838,7 +871,7 @@ function mean_summary(
     U::AbstractMatrix,
     V::AbstractMatrix;
     centre::AbstractVector,
-    nuisance=_DEFAULT_NUISANCE,
+    nuisance=nothing,
     polish::Int=50,
     em::Int=10,
     gtol::Real=1e-6,
@@ -850,7 +883,7 @@ function mean_summary(
     size(U) == (k, k) ||
         throw(DimensionMismatch("U and V must be $k × $k (the latents); got $(size(U))"))
     polish >= 0 || throw(ArgumentError("polish must be nonnegative"))
-    p = _MeanPrior(F, U, V, centre; nuisance)
+    p = _MeanPrior(F, U, V, centre; nuisance=_resolve_nuisance(cache, nuisance))
     d = size(F, 2)
     names_ = names === nothing ? ["theta$(i)" for i in 1:d] : String.(collect(names))
     length(names_) == d || throw(DimensionMismatch("need $d names; got $(length(names_))"))
@@ -941,13 +974,14 @@ function mean_summary(
 end
 
 """
-    laplace_objective(cache, F, U, V, θ; nuisance=(:b, :B, :Q, :x0, :B0),
-                      polish=50, em=10, gtol=1e-6) -> Real
+    laplace_objective(cache, F, U, V, θ; nuisance=nothing, polish=50, em=10,
+                      gtol=1e-6) -> Real
 
 The objective of [`mean_summary`](@ref) at its mode for the centre `θ`:
 `min_{A, ψ} −log p(y | A, ψ) + ½ (vec A − Fθ)'Π(vec A − Fθ)`, `Π = V⁻¹ ⊗ U⁻¹`,
-found by the same polish from the cache's point (constants and the Laplace
-approximation's log-determinant left out). The change between two centres,
+found by the same polish from the cache's point, over the same blocks
+(`nuisance` as there; constants and the Laplace approximation's
+log-determinant left out). The change between two centres,
 against a summary's prediction `aᵀΔ − ½ Δᵀ I Δ` (with the opposite sign: this
 is the negative log-likelihood), is a trust ratio for the summary's quadratic.
 A warning is given when the polish does not converge (see
@@ -959,12 +993,12 @@ function laplace_objective(
     U::AbstractMatrix,
     V::AbstractMatrix,
     θ::AbstractVector;
-    nuisance=_DEFAULT_NUISANCE,
+    nuisance=nothing,
     polish::Int=50,
     em::Int=10,
     gtol::Real=1e-6,
 ) where {T<:Real}
-    p = _MeanPrior(F, U, V, θ; nuisance)
+    p = _MeanPrior(F, U, V, θ; nuisance=_resolve_nuisance(cache, nuisance))
     cache, _, run = _mean_polish(cache, p; steps=polish, em, gtol=T(gtol))
     if !(run.status in (:converged, :floor))
         reasons = _unconverged_reasons(run.status, T[], Bool[], zero(T))
