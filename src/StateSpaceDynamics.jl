@@ -108,6 +108,9 @@ include("lds/trial_elbo.jl")
 include("lds/marginal_information.jl")
 include("stats/weight_information.jl")
 include("stats/mean_information.jl")
+include("group/types.jl")
+include("group/fit_group.jl")
+include("group/calibrate.jl")
 
 # Errors/Exceptions/Validations
 export validate_SLDS, validate_LDS, validate_probvec
@@ -142,6 +145,7 @@ export weight_summary, weight_loglik, weight_profile, offset_summary
 export set_given_prior!, clear_given_prior!
 export observed_information_mul, observed_information_mul!, observed_information
 export mean_design, mean_summary, laplace_objective
+export fit_group, group_contrast, calibrate_summaries
 
 # Monotonic rational-quadratic splines (the normalizing-flow layer of a
 # `SplineGaussianObservationModel`; usable on their own).

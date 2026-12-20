@@ -880,6 +880,10 @@ using SSDTest
         include("KernelPrior/WeightInformation.jl")
     end
 
+    @testset verbose = true "Group models" begin
+        include("Group/FitGroup.jl")
+    end
+
     @testset verbose = true "Priors" begin
         include("Priors/Priors.jl")
         test_iw_prior_helpers()

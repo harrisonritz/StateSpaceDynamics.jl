@@ -211,8 +211,10 @@ natural   r = I θ̃ + a
   error. This matters for the first study: at `k = 256` the recovery
   emissions have `r = 102`, so `C = ΦĤ` has rank 102 and `Q` is held, and the
   summaries are conditional on `Q̂`. Profiling `B` and `Q` lowered the
-  information by a median 1.4–1.7× in the prototype (at `k ≤ r`). Open: the
-  user's choice between holding `Q`, a weak proper prior on `Q` (and `x0`)
+  information by a median 1.4–1.7× in the prototype (at `k ≤ r`). **Decided
+  (the user, 2026-12-20): `Q` is held when `k` exceeds the emission's rank**,
+  which is what the default does; the calibration (§5) measures what that
+  leaves. The alternatives were a weak proper prior on `Q` (and `x0`)
   centred at the fit, profiling `Q` only where the likelihood has curvature,
   or `k ≤ r` for pooled studies. The first two were compared on dense
   references with `H` integrated (`q_prior_comparison.jl`, five cases at
@@ -265,6 +267,20 @@ natural   r = I θ̃ + a
 
 New folder `src/group/`:
 `fit_group(summaries, X; components, df=4, sd_prior, reml=true, info_scale=nothing) -> GroupPosterior`.
+
+As built (2026-12-20; `fit_group`'s docstring has every keyword): a summary
+is a `MeanSummary`, a `WeightSummary` or a named tuple
+`(; names, natural, information)`. With `Ω/λ_s = L_s L_s'` and
+`θ_s = X_s γ + L_s z`, each subject's terms come from
+`G_s = I + L_s' I_s L_s`, so neither `I_s` nor `Ω` is inverted: a singular
+information and a variance at zero are both allowed. The objective is the
+log of the restricted marginal likelihood of the summaries with the `τ`
+prior; for finite `df` it is a lower bound (the posterior of `θ_s` and `λ_s`
+is factorised; about 0.08 nats a subject below the exact value in a test at
+`df = 3`). EM reaches a variance of zero only sublinearly, so every tenth
+iteration a falling variance is moved to its floor when the objective is no
+lower there. `γ`'s covariance is conditional on the fitted variances and
+scales.
 
 Each subject enters as its natural parameters `(r_s, I_s)`, so the surrogate
 stays valid where `θ̃_s` is not a mode and `I_s` is never inverted. Subjects
@@ -365,7 +381,7 @@ cross-check.
   mixed blocks included, against ForwardDiff of the reference; trials of
   different length, `B0`, stripping `Δ`. With S2's review: `Q` and `P0` at a
   condition number of 2e4 against the reference, with the warning.
-- [ ] **V1** (`test/Group/FitGroup.jl`): `fit_group` on synthetic Gaussian
+- [x] **V1** (`test/Group/FitGroup.jl`): `fit_group` on synthetic Gaussian
   summaries against the brute-force restricted likelihood: `Ω = 0`, a large
   `Ω`, one outlying subject, covariates, an indefinite `I_s`, interval
   coverage, REML against ML, the cavity against an explicit refit without
@@ -607,10 +623,13 @@ developed together on one core (the user's choice). Two tracks share S4:
   `test/LinearDynamicalSystems/ObservedInformation.jl`; `bench_information.jl`.)
 - [~] S3. `mean_design`, `mean_summary` (polish, block PCG, the objective
   value and `laplace_objective`); V2; V3; V4. (2026-12-20: built and tested;
-  V3 done, V2 and V4 in part (§7). Open: what to do with `Q` when `k`
-  exceeds the emission's rank (§3).)
-- [ ] S4. `fit_group` (one or several variance components, Student-t,
-  REML), `calibrate_summaries`; V1.
+  V3 done, V2 and V4 in part (§7). `Q` is held when `k` exceeds the
+  emission's rank (§3).)
+- [x] S4. `fit_group` (one or several variance components, Student-t,
+  REML), `calibrate_summaries`; V1. (2026-12-20: `src/group/`, with
+  `group_contrast`; tests in `test/Group/FitGroup.jl`. Not built: the
+  per-trial sandwich beside the calibration, and the re-expansion check,
+  which belongs to V6's rounds.)
 - [ ] S5. The given block on `[m; β]` and `seed!`; V6.
 - [x] S6. Covariance weights, complete-data tier (§10), independent of S1–S3:
   `weight_summary` with the offset profiled, profiling of the non-pooled
@@ -699,3 +718,7 @@ existing dynameg fit holds or means, dynameg bumps `CONSTRAINED_VERSION`.
   strength and can understate it by as much. Recommended to the user: hold
   `Q` in the first study and let V5's calibration measure what is left. Not
   yet decided.
+- 2026-12-20: the user chose to hold `Q` when `k` exceeds the emission's rank
+  (the default as built).
+- 2026-12-20: S4 built: `fit_group`, `group_contrast`, `calibrate_summaries`
+  (§4, §5), tested against a brute-force restricted likelihood (V1).

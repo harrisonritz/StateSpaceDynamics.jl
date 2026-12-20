@@ -351,6 +351,16 @@ StateSpaceDynamics.MeanSummary
 laplace_objective
 ```
 
+### Group models
+
+```@docs
+fit_group
+StateSpaceDynamics.GroupPosterior
+StateSpaceDynamics.GroupComponent
+group_contrast
+calibrate_summaries
+```
+
 
 ## Internals
 
