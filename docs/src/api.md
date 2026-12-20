@@ -323,6 +323,9 @@ information_cache
 StateSpaceDynamics.MarginalCache
 marginal_nll
 marginal_score
+observed_information_mul
+observed_information_mul!
+observed_information
 transform_latents!
 ```
 

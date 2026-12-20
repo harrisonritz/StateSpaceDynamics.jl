@@ -57,7 +57,9 @@ plug-in Gaussian LDS (`lds`), the trials (`data`), the exact posterior of every
 trial's latent path (`tfs`, with the workspaces `sws_pool` that hold the
 covariance shared by trials of one length), the sufficient statistics (`suf`)
 and the marginal negative log-likelihood (`nll`). Read it through
-[`marginal_nll`](@ref) and [`marginal_score`](@ref).
+[`marginal_nll`](@ref), [`marginal_score`](@ref) and
+[`observed_information_mul`](@ref); the last builds the tangent smoother's
+factorizations (one per trial length) on its first call and keeps them here.
 """
 struct MarginalCache{T<:Real,L<:LinearDynamicalSystem{T},D<:Data{T}}
     lds::L
@@ -66,6 +68,15 @@ struct MarginalCache{T<:Real,L<:LinearDynamicalSystem{T},D<:Data{T}}
     sws_pool::Vector{SmoothWorkspace{T}}
     suf::SufficientStatistics{T}
     nll::T
+    # the tangent smoother's factorizations, built on first use (`_tangent_state`)
+    tangent::Base.RefValue{Any}
+    lock::ReentrantLock
+end
+
+function MarginalCache(lds, data, tfs, sws_pool, suf, nll)
+    return MarginalCache(
+        lds, data, tfs, sws_pool, suf, nll, Ref{Any}(nothing), ReentrantLock()
+    )
 end
 
 const _InformationEmission{T} = Union{
@@ -607,16 +618,538 @@ function _fd_information_mul(cache::MarginalCache, v::NamedTuple; h::Real=1e-5)
     return NamedTuple{keys(θ)}(Tuple(-(plus[b] .- minus[b]) ./ (2h) for b in keys(θ)))
 end
 
+# ----------------------------------------------------------------------------
+# The observed information, by the tangent smoother (PLAN.md §2, S2)
+# ----------------------------------------------------------------------------
+
+#= The posterior of a trial's latent path is `N(J⁻¹h, J⁻¹)` with `J` block
+tridiagonal (resource §2): with `Ω = Q⁻¹`, `F = R⁻¹`, `c_t = b + B u_t` and
+`μ_1 = x0` or `B0 u0`,
+
+    J_11 += P0⁻¹,                   h_1 += P0⁻¹ μ_1
+    J_tt += C'F C,                  h_t += C'F (y_t − d − D v_t)
+    J_tt += A'Ω A  (t < L),         h_t += −A'Ω c_t        (t < L)
+    J_tt += Ω      (t > 1),         h_t += Ω c_{t−1}       (t > 1)
+    J_{t+1,t} = −Ω A = E.
+
+`J` does not depend on the data or the inputs, so the trials of one length `L`
+share it: one factorization per length (a bucket), `D_1 = J_11`,
+`L_t = E D_t⁻¹`, `D_{t+1} = J_{t+1,t+1} − L_t E'`, and its selected inverse
+`V_LL = D_L⁻¹`, `V_{t+1,t} = −V_{t+1,t+1} L_t`,
+`V_tt = D_t⁻¹ + L_t' V_{t+1,t+1} L_t`.
+
+Along a direction `v` of the state model's parameters the score's moments move
+through the posterior: the mean by `ẋ = J⁻¹(ḣ − J̇ x̄)` (one solve per trial,
+all the trials of a bucket at once) and the covariances by the tangent of the
+factorization and of the selected inverse (once per bucket). The observed
+information along `v` is minus the derivative of the score, the product rule
+on `_score_from_moments`: its explicit dependence on the parameters plus its
+dependence on the moments. The emission (`C`, `R`, `d`, `D`) is held, so the
+data enter only through `x̄`. =#
+
+struct _TangentBucket{T<:Real}
+    trials::Vector{Int}
+    Dinv::Array{T,3}    # D_t⁻¹, k × k × L
+    Lf::Array{T,3}      # L_t = E D_t⁻¹, k × k × (L − 1)
+    V::Array{T,3}       # V_tt, k × k × L
+end
+
+struct _TangentState{T<:Real}
+    Ω::Matrix{T}            # Q⁻¹
+    P0i::Matrix{T}          # P0⁻¹
+    E::Matrix{T}            # J_{t+1,t} = −Ω A
+    buckets::Vector{_TangentBucket{T}}
+    moments::_ScoreMoments{T}   # the score's moments, summed over the trials
+    mu1::Matrix{T}          # each trial's initial mean, k × ntrials
+end
+
+# The factorization and selected inverse of the `J` of trials of length `L`.
+function _tangent_bucket(
+    trials::Vector{Int},
+    L::Int,
+    CFC::Matrix{T},
+    AΩA::Matrix{T},
+    Ω::Matrix{T},
+    P0i::Matrix{T},
+    E::Matrix{T},
+) where {T<:Real}
+    k = size(Ω, 1)
+    Dinv = zeros(T, k, k, L)
+    Lf = zeros(T, k, k, max(L - 1, 0))
+    V = zeros(T, k, k, L)
+    function block(t)
+        return CFC .+ (t < L ? AΩA : zero(T)) .+ (t > 1 ? Ω : zero(T)) .+
+               (t == 1 ? P0i : zero(T))
+    end
+    D = block(1)
+    for t in 1:L
+        Dinv[:, :, t] .= _sym_part(inv(cholesky(Symmetric(_sym_part(D)))))
+        t == L && break
+        Lt = E * view(Dinv, :, :, t)
+        Lf[:, :, t] .= Lt
+        D = block(t + 1) .- Lt * E'
+    end
+    V[:, :, L] .= view(Dinv, :, :, L)
+    for t in (L - 1):-1:1
+        Lt = view(Lf, :, :, t)
+        V[:, :, t] .= _sym_part(view(Dinv, :, :, t) .+ Lt' * view(V, :, :, t + 1) * Lt)
+    end
+    return _TangentBucket{T}(trials, Dinv, Lf, V)
+end
+
+# The tangent smoother's state of `cache`, built once (under the cache's lock).
+function _tangent_state(cache::MarginalCache{T}) where {T<:Real}
+    state = cache.tangent[]
+    state === nothing || return state::_TangentState{T}
+    return lock(cache.lock) do
+        cache.tangent[] === nothing && (cache.tangent[] = _build_tangent_state(cache))
+        return cache.tangent[]::_TangentState{T}
+    end
+end
+
+function _build_tangent_state(cache::MarginalCache{T}) where {T<:Real}
+    sm, om = cache.lds.state_model, cache.lds.obs_model
+    A = Matrix{T}(sm.A)
+    Ω = _sym_part(inv(cholesky(Symmetric(Matrix{T}(sm.Q)))))
+    P0i = _sym_part(inv(cholesky(Symmetric(Matrix{T}(sm.P0)))))
+    C = Matrix{T}(om.C)
+    CFC = _sym_part(C' * (cholesky(Symmetric(Matrix{T}(om.R))) \ C))
+    AΩA = _sym_part(A' * Ω * A)
+    E = -Ω * A
+    tsteps = cache.data.tsteps
+    lengths = sort!(unique(tsteps))
+    buckets = [
+        _tangent_bucket(findall(==(L), tsteps), L, CFC, AΩA, Ω, P0i, E) for L in lengths
+    ]
+    sums = IdDict{Any,Any}()
+    moments = _trial_moments(cache, 1, sums)
+    for n in 2:length(tsteps)
+        moments = _add_moments(moments, _trial_moments(cache, n, sums))
+    end
+    ntrials = length(tsteps)
+    mu1 = if isempty(sm.B0)
+        repeat(Vector{T}(sm.x0), 1, ntrials)
+    else
+        Matrix{T}(sm.B0) * cache.data.ux0
+    end
+    return _TangentState{T}(Ω, P0i, E, buckets, moments, mu1)
+end
+
+# What a direction does to the canonical form: the blocks of `J̇` and `Ė`, and
+# the pieces of `ḣ`.
+struct _DirectionTerms{T<:Real}
+    Ω̇::Matrix{T}            # d(Q⁻¹) = −Ω δQ Ω
+    P0i̇::Matrix{T}          # d(P0⁻¹)
+    trans::Matrix{T}        # d(A'ΩA), added to J̇_tt for t < L
+    Ė::Matrix{T}            # d(−ΩA)
+    δA::Matrix{T}
+    δb::Vector{T}
+    δB::Matrix{T}
+    δμ::Union{Vector{T},Matrix{T}}   # δx0, or δB0
+end
+
+function _direction_terms(
+    sm::GaussianStateModel{T}, st::_TangentState{T}, v::NamedTuple
+) where {T<:Real}
+    k, m = size(sm.A, 1), size(sm.B, 2)
+    A, Ω, P0i = Matrix{T}(sm.A), st.Ω, st.P0i
+    δA = Matrix{T}(v.A)
+    δb = Vector{T}(v.b)
+    δB = m > 0 ? Matrix{T}(v.B) : zeros(T, k, 0)
+    Ω̇ = -Ω * _sym_part(Matrix{T}(v.Q)) * Ω
+    P0i̇ = -P0i * _sym_part(Matrix{T}(v.P0)) * P0i
+    ΩδA = Ω * δA
+    trans = _sym_part(δA' * Ω * A .+ A' * ΩδA .+ A' * Ω̇ * A)
+    Ė = -Ω̇ * A .- ΩδA
+    δμ = isempty(sm.B0) ? Vector{T}(v.x0) : Matrix{T}(v.B0)
+    return _DirectionTerms{T}(Ω̇, P0i̇, trans, Ė, δA, δb, δB, δμ)
+end
+
+# J̇_tt of a trial of length L.
+function _jdot!(out::Matrix{T}, d::_DirectionTerms{T}, t::Int, L::Int) where {T<:Real}
+    fill!(out, zero(T))
+    t < L && (out .+= d.trans)
+    t > 1 && (out .+= d.Ω̇)
+    t == 1 && (out .+= d.P0i̇)
+    return out
+end
+
+#= The tangents of the covariance sums of one bucket: `Σ_{t<L} V̇_tt`,
+`Σ_{t>1} V̇_tt`, `Σ_t V̇_{t+1,t}` and `V̇_11`, by the tangent of the block
+factorization and of the selected inverse:
+
+    Ḋ_1 = J̇_11,   L̇_t = (Ė − L_t Ḋ_t) D_t⁻¹,   Ḋ_{t+1} = J̇_{t+1,t+1} − L̇_t E' − L_t Ė'
+    V̇_LL = −D_L⁻¹ Ḋ_L D_L⁻¹,   V̇_{t+1,t} = −V̇_{t+1,t+1} L_t − V_{t+1,t+1} L̇_t
+    V̇_tt = −D_t⁻¹ Ḋ_t D_t⁻¹ + L̇_t' V_{t+1,t+1} L_t + L_t' V̇_{t+1,t+1} L_t + L_t' V_{t+1,t+1} L̇_t
+=#
+function _covariance_tangent(
+    bk::_TangentBucket{T}, st::_TangentState{T}, d::_DirectionTerms{T}
+) where {T<:Real}
+    k, _, L = size(bk.V)
+    E = st.E
+    Ḋ = zeros(T, k, k, L)
+    J̇ = zeros(T, k, k)
+    _jdot!(J̇, d, 1, L)
+    Ḋ[:, :, 1] .= J̇
+    L̇ = zeros(T, k, k)
+    for t in 1:(L - 1)
+        Lt, Dinv = view(bk.Lf, :, :, t), view(bk.Dinv, :, :, t)
+        L̇ .= (d.Ė .- Lt * view(Ḋ, :, :, t)) * Dinv
+        _jdot!(J̇, d, t + 1, L)
+        Ḋ[:, :, t + 1] .= _sym_part(J̇ .- L̇ * E' .- Lt * d.Ė')
+    end
+    before, after, lag = zeros(T, k, k), zeros(T, k, k), zeros(T, k, k)
+    DinvL = view(bk.Dinv, :, :, L)
+    V̇next = _sym_part(-DinvL * view(Ḋ, :, :, L) * DinvL)
+    L > 1 && (after .+= V̇next)
+    for t in (L - 1):-1:1
+        Lt, Dinv = view(bk.Lf, :, :, t), view(bk.Dinv, :, :, t)
+        Vnext = view(bk.V, :, :, t + 1)
+        L̇ .= (d.Ė .- Lt * view(Ḋ, :, :, t)) * Dinv
+        VL̇ = Vnext * L̇
+        lag .-= V̇next * Lt .+ VL̇
+        X = Lt' * VL̇
+        V̇t = -Dinv * view(Ḋ, :, :, t) * Dinv .+ X .+ X' .+ Lt' * V̇next * Lt
+        V̇t = _sym_part(V̇t)
+        before .+= V̇t
+        t > 1 && (after .+= V̇t)
+        V̇next = V̇t
+    end
+    return before, after, lag, V̇next
+end
+
+#= The mean tangents `ẋ = J⁻¹(ḣ − J̇ x̄)` of the trials `ns` of a bucket, as a
+`k × N × L` array, with their means `X` and inputs `U` (`m × N × L`) beside.
+The forward and back substitution of the block factorization take every trial
+of the chunk as one matrix right-hand side. =#
+function _mean_tangent(
+    cache::MarginalCache{T},
+    bk::_TangentBucket{T},
+    st::_TangentState{T},
+    d::_DirectionTerms{T},
+    ns::AbstractVector{Int},
+) where {T<:Real}
+    sm = cache.lds.state_model
+    k, _, L = size(bk.V)
+    m = size(sm.B, 2)
+    N = length(ns)
+    A, b, B = Matrix{T}(sm.A), Vector{T}(sm.b), Matrix{T}(sm.B)
+    Ω = st.Ω
+    X = zeros(T, k, N, L)
+    U = zeros(T, m, N, L)
+    for (j, n) in enumerate(ns)
+        X[:, j, :] .= cache.tfs[n].x_smooth
+        m > 0 && (U[:, j, :] .= view(cache.data.ux[n], :, 1:L))
+    end
+    μ1 = st.mu1[:, ns]
+    δμ1 = if d.δμ isa Vector
+        repeat(d.δμ, 1, N)
+    else
+        d.δμ * view(cache.data.ux0, :, ns)
+    end
+    # ḣ's pieces: dc_t = −(δA'Ω + A'Ω̇) c_t − A'Ω ċ_t and its successor's Ω̇ c_t + Ω ċ_t
+    out_scale = d.δA' * Ω .+ A' * d.Ω̇
+    AΩ = A' * Ω
+    R = zeros(T, k, N, L)
+    J̇ = zeros(T, k, k)
+    for t in 1:L
+        Rt = view(R, :, :, t)
+        if t < L
+            Ct = b .+ B * view(U, :, :, t)
+            Ċt = d.δb .+ d.δB * view(U, :, :, t)
+            Rt .-= out_scale * Ct .+ AΩ * Ċt
+            view(R, :, :, t + 1) .+= d.Ω̇ * Ct .+ Ω * Ċt
+        end
+        if t == 1
+            Rt .+= d.P0i̇ * μ1 .+ st.P0i * δμ1
+        end
+        _jdot!(J̇, d, t, L)
+        Rt .-= J̇ * view(X, :, :, t)
+        t > 1 && (Rt .-= d.Ė * view(X, :, :, t - 1))
+        t < L && (Rt .-= d.Ė' * view(X, :, :, t + 1))
+    end
+    # forward substitution, then back substitution, in place
+    for t in 1:(L - 1)
+        view(R, :, :, t + 1) .-= view(bk.Lf, :, :, t) * view(R, :, :, t)
+    end
+    R[:, :, L] .= view(bk.Dinv, :, :, L) * view(R, :, :, L)
+    for t in (L - 1):-1:1
+        R[:, :, t] .=
+            view(bk.Dinv, :, :, t) * view(R, :, :, t) .-
+            view(bk.Lf, :, :, t)' * view(R, :, :, t + 1)
+    end
+    return R, X, U, μ1, δμ1
+end
+
+# The trials of a bucket are taken this many at a time, so that the mean
+# tangents' `k × N × L` arrays stay small.
+const _TANGENT_CHUNK = 64
+
+#= The tangents of the score's moments along `d`, summed over the trials. =#
+function _moment_tangent(
+    cache::MarginalCache{T}, st::_TangentState{T}, d::_DirectionTerms{T}
+) where {T<:Real}
+    sm = cache.lds.state_model
+    k, m = size(sm.A, 1), size(sm.B, 2)
+    q0 = size(cache.data.ux0, 1)
+    w = k + 1 + m
+    x, one_, u = 1:k, k + 1, (k + 2):w
+    Szz, Sxz, Sxx = zeros(T, w, w), zeros(T, k, w), zeros(T, k, k)
+    r1, r1u, S0 = zeros(T, k), zeros(T, k, isempty(sm.B0) ? 0 : q0), zeros(T, k, k)
+    for bk in st.buckets
+        L = size(bk.V, 3)
+        nb = T(length(bk.trials))
+        before, after, lag, first = _covariance_tangent(bk, st, d)
+        view(Szz, x, x) .+= nb .* before
+        Sxx .+= nb .* after
+        view(Sxz, :, x) .+= nb .* lag
+        S0 .+= nb .* first
+        for start in 1:_TANGENT_CHUNK:length(bk.trials)
+            ns = bk.trials[start:min(start + _TANGENT_CHUNK - 1, end)]
+            Ẋ, X, U, μ1, δμ1 = _mean_tangent(cache, bk, st, d, ns)
+            if L > 1
+                Xp = reshape(view(X, :, :, 1:(L - 1)), k, :)
+                Ẋp = reshape(view(Ẋ, :, :, 1:(L - 1)), k, :)
+                Xn = reshape(view(X, :, :, 2:L), k, :)
+                Ẋn = reshape(view(Ẋ, :, :, 2:L), k, :)
+                Ẋp_sum = vec(sum(Ẋp; dims=2))
+                block = Ẋp * Xp'
+                view(Szz, x, x) .+= block .+ block'
+                view(Szz, x, one_) .+= Ẋp_sum
+                view(Szz, one_, x) .+= Ẋp_sum
+                view(Sxz, :, x) .+= Ẋn * Xp' .+ Xn * Ẋp'
+                view(Sxz, :, one_) .+= vec(sum(Ẋn; dims=2))
+                block = Ẋn * Xn'
+                Sxx .+= block .+ block'
+                if m > 0
+                    Up = reshape(view(U, :, :, 1:(L - 1)), m, :)
+                    cross = Ẋp * Up'
+                    view(Szz, x, u) .+= cross
+                    view(Szz, u, x) .+= cross'
+                    view(Sxz, :, u) .+= Ẋn * Up'
+                end
+            end
+            ṙ = view(Ẋ, :, :, 1) .- δμ1
+            r = view(X, :, :, 1) .- μ1
+            r1 .+= vec(sum(ṙ; dims=2))
+            isempty(sm.B0) || (r1u .+= ṙ * view(cache.data.ux0, :, ns)')
+            block = ṙ * r'
+            S0 .+= block .+ block'
+        end
+    end
+    return _ScoreMoments{T}(Szz, Sxz, Sxx, zero(T), r1, r1u, S0, zero(T))
+end
+
+#= Minus the derivative of the score along the direction: the product rule on
+`_score_from_moments`, with `s` the moments and `ṡ` their tangents. =#
+function _information_from_tangents(
+    sm::GaussianStateModel{T},
+    st::_TangentState{T},
+    s::_ScoreMoments{T},
+    ṡ::_ScoreMoments{T},
+    d::_DirectionTerms{T},
+    blocks,
+) where {T<:Real}
+    k, m = size(sm.A, 1), size(sm.B, 2)
+    Ω, P0i = st.Ω, st.P0i
+    W = hcat(Matrix{T}(sm.A), Vector{T}(sm.b), Matrix{T}(sm.B))
+    Ẇ = hcat(d.δA, d.δb, d.δB)
+    gW = d.Ω̇ * (s.Sxz .- W * s.Szz) .+ Ω * (ṡ.Sxz .- Ẇ * s.Szz .- W * ṡ.Szz)
+    pairs = Pair{Symbol,Any}[]
+    for block in blocks
+        value = if block === :A
+            -gW[:, 1:k]
+        elseif block === :b
+            -gW[:, k + 1]
+        elseif block === :B
+            -gW[:, (k + 2):(k + 1 + m)]
+        elseif block === :Q
+            S = s.Sxx .- W * s.Sxz' .- s.Sxz * W' .+ W * s.Szz * W'
+            Ṡ =
+                ṡ.Sxx .- Ẇ * s.Sxz' .- W * ṡ.Sxz' .- ṡ.Sxz * W' .- s.Sxz * Ẇ' .+
+                Ẇ * s.Szz * W' .+ W * ṡ.Szz * W' .+ W * s.Szz * Ẇ'
+            -_sym_part((d.Ω̇ * S * Ω .+ Ω * Ṡ * Ω .+ Ω * S * d.Ω̇ .- s.N .* d.Ω̇) ./ 2)
+        elseif block === :x0
+            -(d.P0i̇ * s.r1 .+ P0i * ṡ.r1)
+        elseif block === :B0
+            -(d.P0i̇ * s.r1u .+ P0i * ṡ.r1u)
+        else # :P0
+            -_sym_part(
+                (
+                    d.P0i̇ * s.S0 * P0i .+ P0i * ṡ.S0 * P0i .+ P0i * s.S0 * d.P0i̇ .-
+                    s.n .* d.P0i̇
+                ) ./ 2,
+            )
+        end
+        push!(pairs, block => value)
+    end
+    return NamedTuple(pairs)
+end
+
+function _check_direction(cache::MarginalCache, v::NamedTuple)
+    template = _parameter_values(cache)
+    keys(v) == keys(template) || throw(
+        ArgumentError(
+            "the direction's blocks are $(keys(v)); the model's are $(keys(template))"
+        ),
+    )
+    for b in keys(template)
+        size(v[b]) == size(template[b]) || throw(
+            DimensionMismatch(
+                "the direction's block :$b is $(size(v[b])); the model's is " *
+                "$(size(template[b]))",
+            ),
+        )
+    end
+    return nothing
+end
+
+function _information_mul(cache::MarginalCache{T}, v::NamedTuple) where {T<:Real}
+    _check_direction(cache, v)
+    st = _tangent_state(cache)
+    sm = cache.lds.state_model
+    d = _direction_terms(sm, st, v)
+    ṡ = _moment_tangent(cache, st, d)
+    return _information_from_tangents(sm, st, st.moments, ṡ, d, _model_blocks(sm))
+end
+
 """
     observed_information_mul(cache, v) -> NamedTuple
+    observed_information_mul(cache, vs::AbstractVector) -> Vector
 
 The observed information of the marginal log-likelihood along a direction,
-`−∇²ℓ(θ) v`, for `v` a `NamedTuple` with one entry per block the model has
-(the blocks of [`marginal_score`](@ref), in its order and shapes; `Q` and `P0`
-entries symmetric). The result has the same layout, and pairs with `v` by the
-sum of Frobenius products. A placeholder by central differences of the score
-until the tangent smoother replaces it (docs/dev/group-priors/PLAN.md, S2).
+`−∇²ℓ(θ) v`, exactly, by the tangent of the exact smoother (the user's
+resource §3; docs/dev/group-priors/PLAN.md §2): along `v` the posterior mean of
+every trial moves by one block-tridiagonal solve and the posterior covariance
+by the tangent of its factorization and selected inverse (once per trial
+length), and the score's sufficient sums with them; the result is minus the
+derivative of [`marginal_score`](@ref)'s formulas, their own dependence on the
+parameters included. The cost is about that of one E-step: one covariance
+tangent per trial length (`O(k³ L)`) and one solve per trial (`O(k² L)`, all
+the trials of a length as one matrix right-hand side).
+
+`v` is a `NamedTuple` with one entry per block the model has: the blocks of
+[`marginal_score`](@ref), in its order and shapes (`A`, `b`, `B`, `Q`, `x0` or
+`B0`, `P0`), `Q` and `P0` entries symmetric. The result has the same layout
+and pairs with `v` by the sum of the blocks' Frobenius products, so
+`Σ_b ⟨v_b, out_b⟩` is the second derivative of `−ℓ` along `v`. The emission is
+held (its values are those of the plug-in model).
+
+With a vector of directions the products are spread over Julia's threads (one
+direction per task); set BLAS to one thread for that. The factorizations are
+built on the first call and kept in the cache.
 """
 function observed_information_mul(cache::MarginalCache, v::NamedTuple)
-    return _fd_information_mul(cache, v)
+    return _information_mul(cache, v)
+end
+
+function observed_information_mul(cache::MarginalCache, vs::AbstractVector{<:NamedTuple})
+    foreach(v -> _check_direction(cache, v), vs)
+    _tangent_state(cache)
+    out = Vector{Any}(undef, length(vs))
+    tforeach(eachindex(vs)) do i
+        out[i] = _information_mul(cache, vs[i])
+    end
+    return [o for o in out]
+end
+
+"""
+    observed_information_mul!(out, cache, v) -> out
+
+[`observed_information_mul`](@ref) into `out`, a `NamedTuple` of arrays laid
+out as `v`.
+"""
+function observed_information_mul!(out::NamedTuple, cache::MarginalCache, v::NamedTuple)
+    keys(out) == keys(v) ||
+        throw(ArgumentError("out's blocks are $(keys(out)); v's are $(keys(v))"))
+    result = _information_mul(cache, v)
+    for b in keys(result)
+        size(out[b]) == size(result[b]) ||
+            throw(DimensionMismatch("out's block :$b is $(size(out[b]))"))
+        copyto!(out[b], result[b])
+    end
+    return out
+end
+
+# The coordinates of the dense information: entrywise blocks column-major,
+# `Q` and `P0` by their lower triangles.
+function _information_coordinates(template::NamedTuple, blocks)
+    names = Tuple{Symbol,Vararg{Int}}[]
+    for b in blocks
+        value = template[b]
+        if b in (:Q, :P0)
+            n = size(value, 1)
+            for j in 1:n, i in j:n
+                push!(names, (b, i, j))
+            end
+        elseif value isa AbstractVector
+            for i in eachindex(value)
+                push!(names, (b, i))
+            end
+        else
+            for j in axes(value, 2), i in axes(value, 1)
+                push!(names, (b, i, j))
+            end
+        end
+    end
+    return names
+end
+
+# The direction of one coordinate (`E_ij + E_ji` for an off-diagonal entry of
+# `Q` or `P0`).
+function _coordinate_direction(template::NamedTuple, name)
+    T = eltype(first(values(template)))
+    v = map(zero, template)
+    b = name[1]
+    if length(name) == 2
+        v[b][name[2]] = one(T)
+    else
+        i, j = name[2], name[3]
+        v[b][i, j] = one(T)
+        b in (:Q, :P0) && (v[b][j, i] = one(T))
+    end
+    return v
+end
+
+# The pairing of a coordinate's direction with a result.
+function _coordinate_value(out::NamedTuple, name)
+    b = name[1]
+    length(name) == 2 && return out[b][name[2]]
+    i, j = name[2], name[3]
+    (b in (:Q, :P0) && i != j) && return out[b][i, j] + out[b][j, i]
+    return out[b][i, j]
+end
+
+"""
+    observed_information(cache; blocks=nothing) -> (; matrix, names)
+
+The dense observed information `−∇²ℓ(θ)` of the marginal log-likelihood over
+the blocks named (default: every block the model has), one column per
+coordinate by [`observed_information_mul`](@ref) (spread over Julia's
+threads). For small models and for checks: it takes one product per
+coordinate.
+
+The coordinates are the entries of `A`, `b`, `B`, `x0` and `B0` (column-major),
+and the lower triangles of `Q` and `P0`: the coordinate `(:Q, i, j)`, `i ≥ j`,
+stands for the symmetric direction `E_ij + E_ji` (`E_ii` on the diagonal), so
+that `c' matrix c` is the second derivative of `−ℓ` along the direction the
+coefficients `c` make. `names` labels each coordinate, `(:A, i, j)`, `(:b, i)`,
+`(:Q, i, j)`. `matrix` is symmetrized; the products' own asymmetry is at
+round-off.
+"""
+function observed_information(cache::MarginalCache{T}; blocks=nothing) where {T<:Real}
+    sm = cache.lds.state_model
+    chosen = _score_blocks(sm, blocks)
+    template = _parameter_values(cache)
+    names = _information_coordinates(template, chosen)
+    n = length(names)
+    _tangent_state(cache)
+    M = zeros(T, n, n)
+    tforeach(1:n) do c
+        out = _information_mul(cache, _coordinate_direction(template, names[c]))
+        for r in 1:n
+            M[r, c] = _coordinate_value(out, names[r])
+        end
+    end
+    return (; matrix=_sym_part(M), names)
 end
