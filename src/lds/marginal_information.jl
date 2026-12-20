@@ -99,9 +99,20 @@ function information_cache(
     lds::LinearDynamicalSystem{T,S,O}, y; ux0=nothing, ux=nothing, uy=nothing
 ) where {T<:Real,S<:GaussianStateModel{T},O<:_InformationEmission{T}}
     plugin = _information_model(lds)
-    data = Data(plugin, y; ux0=ux0, ux=ux, uy=uy)
+    return _information_cache(plugin, Data(plugin, y; ux0=ux0, ux=ux, uy=uy))
+end
+
+#= The cache of a plug-in model (a plain Gaussian LDS without priors, as
+`_information_model` makes) on `data`. The NLL is minus the bound at the exact
+posterior, which is the marginal log-likelihood when no prior enters (to
+rounding; the Kalman filter's `loglikelihood` is the same number). =#
+function _information_cache(
+    plugin::LinearDynamicalSystem{T,<:GaussianStateModel{T},<:GaussianObservationModel{T}},
+    data::Data{T},
+) where {T<:Real}
     suf, tfs, sws_pool = _estep_once(plugin, data)
-    nll = -loglikelihood(plugin, y; ux0=ux0, ux=ux, uy=uy)
+    entropy = sum(fs.entropy for fs in tfs.FilterSmooths; init=zero(T))
+    nll = -elbo!(plugin, suf, sws_pool[1], entropy)
     return MarginalCache(plugin, data, tfs, sws_pool, suf, T(nll))
 end
 
@@ -487,4 +498,125 @@ function _latent_transform(lds::LinearDynamicalSystem{R}, T::AbstractMatrix) whe
     (issuccess(F) && cond(Tm) < 1 / (k * eps(R))) ||
         throw(ArgumentError("T must be invertible"))
     return Tm
+end
+
+# ----------------------------------------------------------------------------
+# Directions in the parameters (shared by the information operators of S2 and
+# the summaries of S3; docs/dev/group-priors/PLAN.md §2–3)
+# ----------------------------------------------------------------------------
+
+#= A direction, a gradient or a value of the state model's parameters is a
+`NamedTuple` with one entry per block the model has (`_model_blocks`, in that
+order: `A`, `b`, `B`, `Q`, `x0` or `B0`, `P0`), each shaped as the array it
+stands for; `Q` and `P0` entries are symmetric. The flat form stacks `vec` of
+each block in that order, `Q` and `P0` as full matrices, so that the dot
+product of two flat vectors is the sum of the blocks' Frobenius products, the
+pairing `dℓ = Σ_b ⟨G_b, δ_b⟩` of `marginal_score`. =#
+
+# The model's current values of its blocks.
+function _parameter_values(sm::GaussianStateModel{T}) where {T<:Real}
+    values = (
+        A=Matrix{T}(sm.A),
+        b=Vector{T}(sm.b),
+        B=Matrix{T}(sm.B),
+        Q=Matrix{T}(sm.Q),
+        x0=Vector{T}(sm.x0),
+        B0=Matrix{T}(sm.B0),
+        P0=Matrix{T}(sm.P0),
+    )
+    return NamedTuple{_model_blocks(sm)}(Tuple(values[b] for b in _model_blocks(sm)))
+end
+_parameter_values(cache::MarginalCache) = _parameter_values(cache.lds.state_model)
+
+# A direction of zeros, shaped as the model's blocks.
+_zero_direction(cache::MarginalCache) = map(zero, _parameter_values(cache))
+
+_flatten_direction(v::NamedTuple) = reduce(vcat, (vec(x) for x in values(v)))
+
+function _unflatten_direction(template::NamedTuple, x::AbstractVector{T}) where {T<:Real}
+    sizes = Tuple(length(v) for v in values(template))
+    length(x) == sum(sizes) ||
+        throw(DimensionMismatch("need $(sum(sizes)) entries; got $(length(x))"))
+    stops = cumsum(collect(sizes))
+    parts = map(enumerate(values(template))) do (i, v)
+        chunk = x[(stops[i] - length(v) + 1):stops[i]]
+        return if v isa AbstractVector
+            Vector{T}(chunk)
+        else
+            Matrix{T}(reshape(chunk, size(v)))
+        end
+    end
+    return NamedTuple{keys(template)}(Tuple(parts))
+end
+function _unflatten_direction(cache::MarginalCache, x::AbstractVector)
+    return _unflatten_direction(_parameter_values(cache), x)
+end
+
+# `θ + α v`, blockwise (`Q` and `P0` kept symmetric).
+function _step_parameters(θ::NamedTuple, v::NamedTuple, α::Real)
+    keys(θ) == keys(v) ||
+        throw(ArgumentError("the direction's blocks are $(keys(v)); need $(keys(θ))"))
+    return NamedTuple{keys(θ)}(
+        Tuple(
+            b in (:Q, :P0) ? _sym_part(θ[b] .+ α .* v[b]) : θ[b] .+ α .* v[b] for
+            b in keys(θ)
+        ),
+    )
+end
+
+# The plug-in model with the state model's blocks set to `θ` (the emission and
+# the blocks not in `θ` as they are).
+function _with_parameters(
+    lds::LinearDynamicalSystem{T,<:GaussianStateModel{T},<:GaussianObservationModel{T}},
+    θ::NamedTuple,
+) where {T<:Real}
+    sm, om = lds.state_model, lds.obs_model
+    get_(name, current) = haskey(θ, name) ? θ[name] : current
+    state = GaussianStateModel(;
+        A=Matrix{T}(get_(:A, sm.A)),
+        Q=Matrix{T}(get_(:Q, sm.Q)),
+        b=Vector{T}(get_(:b, sm.b)),
+        x0=Vector{T}(get_(:x0, sm.x0)),
+        P0=Matrix{T}(get_(:P0, sm.P0)),
+        B0=Matrix{T}(get_(:B0, sm.B0)),
+        B=Matrix{T}(get_(:B, sm.B)),
+    )
+    emission = GaussianObservationModel(;
+        C=copy(om.C),
+        R=copy(om.R),
+        d=copy(om.d),
+        D=copy(om.D),
+        R_diagonal=om.R_diagonal,
+        R_blocks=om.R_blocks === nothing ? nothing : [copy(b) for b in om.R_blocks],
+    )
+    return LinearDynamicalSystem(state, emission)
+end
+
+# The cache at the parameters `θ`, on the same trials.
+function _recache(cache::MarginalCache, θ::NamedTuple)
+    return _information_cache(_with_parameters(cache.lds, θ), cache.data)
+end
+
+#= A reference for the observed information along `v`: central differences of
+the score, `−(∇ℓ(θ + h v) − ∇ℓ(θ − h v)) / 2h`, two E-steps. For tests, and
+for developing what uses the information before the exact operator exists. =#
+function _fd_information_mul(cache::MarginalCache, v::NamedTuple; h::Real=1e-5)
+    θ = _parameter_values(cache)
+    plus = marginal_score(_recache(cache, _step_parameters(θ, v, h)))
+    minus = marginal_score(_recache(cache, _step_parameters(θ, v, -h)))
+    return NamedTuple{keys(θ)}(Tuple(-(plus[b] .- minus[b]) ./ (2h) for b in keys(θ)))
+end
+
+"""
+    observed_information_mul(cache, v) -> NamedTuple
+
+The observed information of the marginal log-likelihood along a direction,
+`−∇²ℓ(θ) v`, for `v` a `NamedTuple` with one entry per block the model has
+(the blocks of [`marginal_score`](@ref), in its order and shapes; `Q` and `P0`
+entries symmetric). The result has the same layout, and pairs with `v` by the
+sum of Frobenius products. A placeholder by central differences of the score
+until the tangent smoother replaces it (docs/dev/group-priors/PLAN.md, S2).
+"""
+function observed_information_mul(cache::MarginalCache, v::NamedTuple)
+    return _fd_information_mul(cache, v)
 end

@@ -107,6 +107,7 @@ include("lds/trial_elbo.jl")
 # curvature of one fit, and summaries of its kernel prior's weights.
 include("lds/marginal_information.jl")
 include("stats/weight_information.jl")
+include("stats/mean_information.jl")
 
 # Errors/Exceptions/Validations
 export validate_SLDS, validate_LDS, validate_probvec
@@ -139,6 +140,8 @@ export NuisanceBlock, NuisanceLDS, NuisanceNoisePrior, NuisanceDynamicsPrior, jo
 export information_cache, marginal_nll, marginal_score, transform_latents!
 export weight_summary, weight_loglik, weight_profile, offset_summary
 export set_given_prior!, clear_given_prior!
+export observed_information_mul, observed_information_mul!, observed_information
+export mean_design, mean_summary, laplace_objective
 
 # Monotonic rational-quadratic splines (the normalizing-flow layer of a
 # `SplineGaussianObservationModel`; usable on their own).

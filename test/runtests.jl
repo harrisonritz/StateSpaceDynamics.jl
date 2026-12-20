@@ -650,6 +650,8 @@ using SSDTest
         include("LinearDynamicalSystems/KernelEmissions.jl")
         include("LinearDynamicalSystems/RBlocks.jl")
         include("LinearDynamicalSystems/MarginalInformation.jl")
+        include("LinearDynamicalSystems/ObservedInformation.jl")
+        include("LinearDynamicalSystems/MeanInformation.jl")
         include("LinearDynamicalSystems/NuisanceBlock.jl")
         @testset "Held-out ELBO and early stopping" begin
             test_holdout_non_breaking()
