@@ -28,18 +28,31 @@ function oi_coordinate_params(params, names, c)
     return NamedTuple{keys(params)}(Tuple(out[b] for b in keys(params)))
 end
 
+# A covariance with eigenvalues from `1/condition` to 1 on random axes.
+function oi_conditioned(rng, k, condition)
+    U = Matrix(qr(randn(rng, k, k)).Q)
+    X = U * Diagonal(exp10.(range(-log10(condition), 0; length=k))) * U'
+    return (X + X') / 2
+end
+
 # A model away from its generating values (so the score is not small) and its
-# trials.
-function oi_case(rng; q0=0, tsteps=[12, 12, 9, 12], mx=2, my=1)
+# trials; `condQ`, `condP0`: `Q` or `P0` with that condition number.
+function oi_case(
+    rng; q0=0, tsteps=[12, 12, 9, 12], mx=2, my=1, condQ=nothing, condP0=nothing
+)
     lds = mi_model(rng; k=3, p=4, mx, my, q0)
+    sm = lds.state_model
+    condQ === nothing || (sm.Q .= oi_conditioned(rng, 3, condQ))
+    condP0 === nothing || (sm.P0 .= oi_conditioned(rng, 3, condP0))
     us, vs, u0 = mi_inputs(rng, lds, tsteps)
     ys = rand(rng, lds, tsteps; ux=us, uy=vs, ux0=u0)[2]
-    lds.state_model.A .+= 0.1 .* randn(rng, 3, 3)
-    lds.state_model.Q .*= 1.2
+    sm.A .+= 0.1 .* randn(rng, 3, 3)
+    sm.Q .*= 1.2
     return lds, ys, us, vs, u0
 end
 
-# The dense observed information against the Hessian of the reference.
+# The dense observed information against the Hessian of the reference. One
+# chunk size for every case, so ForwardDiff compiles the nested duals once.
 function oi_against_reference(rng; kwargs...)
     lds, ys, us, vs, u0 = oi_case(rng; kwargs...)
     cache = information_cache(lds, ys; ux=us, uy=vs, ux0=u0)
@@ -47,7 +60,9 @@ function oi_against_reference(rng; kwargs...)
     params = mi_params(lds)
     u0m = u0 === nothing ? zeros(0, length(ys)) : u0
     f(c) = mi_reference_nll(oi_coordinate_params(params, H.names, c), ys, us, vs, u0m)
-    return H, ForwardDiff.hessian(f, zeros(length(H.names)))
+    x = zeros(length(H.names))
+    return H,
+    ForwardDiff.hessian(f, x, ForwardDiff.HessianConfig(f, x, ForwardDiff.Chunk{9}()))
 end
 
 function oi_random_direction(rng, θ)
@@ -66,12 +81,34 @@ oi_pair(v, w) = dot(SSD._flatten_direction(v), SSD._flatten_direction(w))
         H, reference = oi_against_reference(rng; case...)
         @test H.matrix ≈ reference rtol = 1e-7
         @test issymmetric(H.matrix)
+        # the products as computed, before the symmetrization
+        @test H.asymmetry < 1e-10
     end
     # the coordinates' names
     H, _ = oi_against_reference(rng; q0=2)
     @test first(H.names) == (:A, 1, 1)
     @test (:Q, 2, 1) in H.names && !((:Q, 1, 2) in H.names)
     @test (:B0, 3, 2) in H.names && !any(n -> n[1] === :x0, H.names)
+end
+
+@testset "observed information when Q or P0 is ill-conditioned" begin
+    # Just above the warning's limit (1e4) the Q (P0) blocks still hold about
+    # five digits against the reference, and a warning says they lose accuracy.
+    for (block, case) in ((:Q, (; condQ=2e4)), (:P0, (; condP0=2e4)))
+        rng = StableRNG(54)
+        H, reference = @test_logs (:warn, Regex("$block has condition number")) match_mode =
+            :any oi_against_reference(rng; tsteps=[10, 7], mx=1, case...)
+        @test H.conditioning[block] ≈ 2e4 rtol = 1e-6
+        @test H.matrix ≈ reference rtol = 1e-4
+        rows = findall(n -> n[1] === block, H.names)
+        @test H.matrix[rows, rows] ≈ reference[rows, rows] rtol = 1e-4
+    end
+    # a well-conditioned model gives no warning
+    rng = StableRNG(55)
+    lds, ys, us, vs, _ = oi_case(rng)
+    cache = information_cache(lds, ys; ux=us, uy=vs)
+    H = @test_logs observed_information(cache)
+    @test all(<(1e2), values(H.conditioning))
 end
 
 @testset "observed information along a direction" begin

@@ -98,8 +98,11 @@ const _HOLDABLE = (:Q, :x0, :B0, :P0)
 const _NUISANCE = (:b, :B, :Q, :x0, :B0, :P0)
 #= The default: every block but `P0`. With a flat prior `P0`'s maximiser needs
 more trials than its `k(k + 1)/2` free entries, which no realistic fit has
-(560 trials against 2080 entries at `k = 64`), and holding it changed the
-information for `A` by a few percent in the prototype. =#
+(560 trials against 2080 entries at `k = 64`). The prototype never held `P0`
+alone: holding the initial state's mean and covariance together, with `B` and
+`Q` held, changed the information's eigenvalues by 4 to 14 % at most; with `B`
+and `Q` profiled, profiling the initial state too about doubled the largest
+change at SNR 0.7 (prototype/README.md). Profiling `x0` keeps most of that. =#
 const _DEFAULT_NUISANCE = (:b, :B, :Q, :x0, :B0)
 
 function _held_blocks(nuisance)
@@ -341,8 +344,8 @@ end
 
 #= Minimise the quadratic model `gᵀs + ½ sᵀHs` within `‖s‖_M ≤ Δ`, `M` the
 preconditioner's precision, by preconditioned CG (Steihaug–Toint). Returns the
-step, its predicted decrease, whether it reached the boundary and the
-iterations. The `M`-norms come from recurrences, without applying `M`. =#
+step, its predicted decrease, whether it reached the boundary, the
+iterations and the Hessian products taken. The `M`-norms come from recurrences, without applying `M`. =#
 function _steihaug(
     cache::MarginalCache{T},
     p::_MeanPrior{T},
@@ -392,15 +395,17 @@ function _steihaug(
     end
     Hs = only(_mean_hessian_mul(cache, p, [s]))
     predicted = -(_dot(g, s) + _dot(s, Hs) / 2)
-    return s, predicted, boundary, iters
+    return s, predicted, boundary, iters, iters + 1
 end
 
 #= One ECM step on `f` from the cache's point: with the exact posterior of the
 latents, `[A b B]` maximises the expected complete-data log-likelihood plus the
 prior on `A` given `Q` (the preconditioner's solve of
 `Ω W Szz + [Π(A − M), 0] = Ω Sxz`), then `Q`, the initial mean (`x0`, or `B0`
-by regression on `ux0`) and `P0` their maximisers given the rest. Each keeps
-`Q` and `P0` positive definite, and `f` cannot increase. =#
+by regression on `ux0`) and `P0` their maximisers given the rest: `P0` is the
+scatter of the first states about the initial mean as updated, or as it is when
+it is held. Each keeps `Q` and `P0` positive definite, and `f` cannot
+increase. =#
 function _mean_em_step(cache::MarginalCache{T}, p::_MeanPrior{T}) where {T<:Real}
     sm = cache.lds.state_model
     k = size(sm.A, 1)
@@ -414,16 +419,18 @@ function _mean_em_step(cache::MarginalCache{T}, p::_MeanPrior{T}) where {T<:Real
     S = s.Sxx .- W * s.Sxz' .- s.Sxz * W' .+ W * s.Szz * W'
     next = _unstack_W(θ, W, k)
     next = merge(next, (Q=_sym_part(S ./ s.N),))
+    # `S0` is the scatter about the current initial mean; moving the mean to
+    # its maximiser lowers it, and a held mean leaves it as it is
     if haskey(θ, :x0)
         r̄ = s.r1 ./ s.n
-        next = merge(
-            next, (x0=θ.x0 .+ r̄, P0=_sym_part((s.S0 .- s.n .* (r̄ * r̄')) ./ s.n))
-        )
+        moved = !(:x0 in p.held)
+        S0 = moved ? s.S0 .- s.n .* (r̄ * r̄') : s.S0
+        next = merge(next, (x0=moved ? θ.x0 .+ r̄ : θ.x0, P0=_sym_part(S0 ./ s.n)))
     else
         shift = s.r1u * P.Su0_pinv
-        next = merge(
-            next, (B0=θ.B0 .+ shift, P0=_sym_part((s.S0 .- shift * s.r1u') ./ s.n))
-        )
+        moved = !(:B0 in p.held)
+        S0 = moved ? s.S0 .- shift * s.r1u' : s.S0
+        next = merge(next, (B0=moved ? θ.B0 .+ shift : θ.B0, P0=_sym_part(S0 ./ s.n)))
     end
     # held blocks keep their values
     return NamedTuple{keys(next)}(Tuple(b in p.held ? θ[b] : next[b] for b in keys(next)))
@@ -433,18 +440,47 @@ const _PolishStep{T} = NamedTuple{
     (:kind, :objective, :gradient, :radius, :cg, :accepted),Tuple{Symbol,T,T,T,Int,Bool}
 }
 
+#= The profiled blocks among `Q` and `P0`, each with its smallest eigenvalue at
+the start of the polish. =#
+function _profiled_covariances(p::_MeanPrior, θ::NamedTuple)
+    return [
+        (b, eigmin(Symmetric(Matrix(θ[b])))) for
+        b in (:Q, :P0) if haskey(θ, b) && !(b in p.held)
+    ]
+end
+
+#= Whether a profiled `Q` or `P0` is heading for singularity: its smallest
+eigenvalue below 1e-3 of its value at the start, or below `√eps` of its largest.
+The objective then has no mode inside the cone in that block (a latent the
+emission barely sees, under flat priors), and the polish would follow it to the
+boundary. =#
+function _at_boundary(start, θ::NamedTuple)
+    for (b, λ0) in start
+        λ = eigvals(Symmetric(Matrix(θ[b])))
+        (first(λ) < 1e-3 * λ0 || first(λ) < sqrt(eps(eltype(λ))) * last(λ)) && return true
+    end
+    return false
+end
+
 #= Minimise `f` from the cache's point: up to `em` ECM steps (monotone, robust
 far from the mode, where the covariances make `f` far from quadratic), then up to
 `steps` trust-region Newton steps (Steihaug–Toint, preconditioned by the
 complete-data precision), an ECM step standing in for each Newton step the
 trust region rejects. Each accepted step rebuilds the cache (one E-step).
-Stops at an interior Newton step whose decrement `√(gᵀH⁻¹g)` (from its
-predicted decrease) is below `gtol`, or once no decrease can be measured. The
-ECM warm-up stops early once the preconditioned gradient norm `√(gᵀM⁻¹g)` is
-below `gtol` or a step gains nothing.
-Returns the final cache and a trace: per step its kind (`:em`, `:newton`,
-`:final`), the objective and gradient norm before it, the radius, the CG
-iterations and whether it was taken. =#
+The ECM warm-up stops early once the preconditioned gradient norm `√(gᵀM⁻¹g)`
+is below `gtol` or a step gains nothing.
+Returns the final cache, a trace (per step its kind, `:em`, `:newton` or
+`:final`, the objective and gradient norm before it, the radius, the CG
+iterations and whether it was taken) and how it ended, `(; status, hvps)`:
+- `:converged`: an interior Newton step whose decrement `√(gᵀH⁻¹g)` (from its
+  predicted decrease) is below `gtol`;
+- `:floor`: an interior Newton step whose predicted decrease is at round-off;
+- `:steps`: the Newton steps ran out first;
+- `:stalled`: a step limited by the trust region predicted nothing measurable,
+  or neither the Newton step nor the ECM step after it lowered `f`;
+- `:boundary`: a profiled `Q` or `P0` is heading for singularity
+  (`_at_boundary`);
+and `hvps` the Hessian products taken. The first two are converged. =#
 function _mean_polish(
     cache::MarginalCache{T},
     p::_MeanPrior{T};
@@ -455,12 +491,21 @@ function _mean_polish(
 ) where {T<:Real}
     trace = _PolishStep{T}[]
     f = _mean_objective(cache, p)
+    hvps = 0
+    start = _profiled_covariances(p, _parameter_values(cache))
+    degenerate = false
     function measure(c)
         g = _mean_gradient(c, p)
         P = _complete_precision(c, p)
         return g, P, sqrt(max(_dot(g, _mask(p, _precondition(P, g))), zero(T)))
     end
     g, P, gnorm = measure(cache)
+    function accept!(trial, f_trial)
+        cache, f = trial, f_trial
+        g, P, gnorm = measure(cache)
+        degenerate = _at_boundary(start, _parameter_values(cache))
+        return nothing
+    end
     function em_step!(Δ)
         θ = _mean_em_step(cache, p)
         _admissible(θ) || return false
@@ -470,10 +515,7 @@ function _mean_polish(
         push!(
             trace, (; kind=:em, objective=f, gradient=gnorm, radius=Δ, cg=0, accepted=taken)
         )
-        if taken
-            cache, f = trial, f_trial
-            g, P, gnorm = measure(cache)
-        end
+        taken && accept!(trial, f_trial)
         return taken
     end
     Δ = T(2) * max(gnorm, sqrt(eps(T)))
@@ -481,18 +523,31 @@ function _mean_polish(
         gnorm <= gtol && break
         before = f
         em_step!(Δ) || break
+        degenerate && break
         before - f <= sqrt(eps(T)) * (1 + abs(f)) && break
+    end
+    status = if degenerate
+        :boundary
+    elseif steps == 0
+        gnorm <= gtol ? :converged : :steps
+    else
+        :steps
     end
     Δ = T(2) * max(gnorm, sqrt(eps(T)))
     floor = 16 * eps(T)
-    for _ in 1:steps
+    for _ in 1:(degenerate ? 0 : steps)
         # the inner tolerance tightens as the gradient falls (a forcing term)
         η = min(T(0.1), sqrt(gnorm))
-        s, predicted, boundary, iters = _steihaug(
+        s, predicted, boundary, iters, products = _steihaug(
             cache, p, P, g, Δ; tol=η, maxiter=cg_maxiter
         )
-        # at the mode to round-off: no step can be measured
-        predicted <= floor * (1 + abs(f)) && break
+        hvps += products
+        # no decrease can be measured: at the mode to round-off when the step
+        # is interior, stalled when the trust region limits it
+        if predicted <= floor * (1 + abs(f))
+            status = boundary ? :stalled : :floor
+            break
+        end
         # converged: an interior Newton step whose decrement √(2 × predicted
         # decrease) is below `gtol`, taken below if it lowers `f`
         converged = !boundary && sqrt(2predicted) <= gtol
@@ -512,18 +567,27 @@ function _mean_polish(
             Δ = 2Δ
         end
         if accepted
-            cache, f = trial, f_trial
-            g, P, gnorm = measure(cache)
-        else
-            converged && break
-            em_step!(Δ) || break
+            accept!(trial, f_trial)
+        elseif converged
+            status = :converged
+            break
+        elseif !em_step!(Δ)
+            status = :stalled
+            break
         end
-        converged && break
+        if degenerate
+            status = :boundary
+            break
+        end
+        if converged
+            status = :converged
+            break
+        end
     end
     push!(
         trace, (; kind=:final, objective=f, gradient=gnorm, radius=Δ, cg=0, accepted=true)
     )
-    return cache, trace
+    return cache, trace, (; status, hvps)
 end
 
 # ----------------------------------------------------------------------------
@@ -532,8 +596,10 @@ end
 
 #= Preconditioned CG for `(H + Π_joint) X = B`, the columns run in lockstep (one
 batched Hessian product per iteration over the columns still running). Each
-column stops at a preconditioned residual below `rtol` of its start. Returns
-the solutions, the iterations and the final relative residuals. =#
+column stops at a preconditioned residual below `rtol` of its start, or where
+it meets curvature that is not positive (a breakdown: the point is not a
+minimum of `f`). Returns the solutions, the iterations, the final relative
+residuals and the breakdowns. =#
 function _mean_solve(
     cache::MarginalCache{T},
     p::_MeanPrior{T},
@@ -551,6 +617,7 @@ function _mean_solve(
     start = sqrt.(max.(ry, zero(T)))
     iters = zeros(Int, ncol)
     residual = ones(T, ncol)
+    breakdown = falses(ncol)
     running = [start[j] > 0 for j in 1:ncol]
     for j in 1:ncol
         running[j] || (residual[j] = zero(T))
@@ -564,6 +631,7 @@ function _mean_solve(
             dHd = _dot(D[j], HD[i])
             if !(dHd > 0)
                 running[j] = false
+                breakdown[j] = true
                 continue
             end
             α = ry[j] / dHd
@@ -580,7 +648,7 @@ function _mean_solve(
             ry[j] = ry_next
         end
     end
-    return X, iters, residual
+    return X, iters, residual, Vector{Bool}(breakdown)
 end
 
 # Project a symmetric `I` onto the PSD cone, dropping `a`'s components on the
@@ -594,6 +662,33 @@ function _psd_project(I::AbstractMatrix{T}, a::AbstractVector{T}) where {T<:Real
     dropped = vectors[:, negative]
     a_psd = a .- dropped * (dropped' * a)
     return I_psd, a_psd, values[negative]
+end
+
+# Why a summary did not converge, in words.
+function _unconverged_reasons(status::Symbol, residuals, breakdown, rtol)
+    reasons = String[]
+    status === :steps &&
+        push!(reasons, "the polish used its Newton steps (`polish`) before converging")
+    status === :stalled && push!(reasons, "the polish stalled before converging")
+    status === :boundary && push!(
+        reasons,
+        "a profiled Q or P0 is heading for singularity, so the objective has no " *
+        "mode inside the cone (a latent the emission barely sees, under flat priors): " *
+        "hold it by leaving it out of `nuisance`",
+    )
+    nb = count(breakdown)
+    nb > 0 && push!(
+        reasons,
+        "the information's solve met curvature that is not positive in $nb of " *
+        "$(length(breakdown)) columns: the polished point is not a minimum",
+    )
+    nr = count(j -> !breakdown[j] && residuals[j] > rtol, eachindex(residuals))
+    nr > 0 && push!(
+        reasons,
+        "the information's solve ended above `rtol` in $nr of $(length(residuals)) " *
+        "columns (`maxiter`)",
+    )
+    return reasons
 end
 
 """
@@ -622,13 +717,29 @@ and the other blocks of the state model profiled. Built by
   there, without the constants of the Gaussian prior and without the
   log-determinant of the Laplace approximation.
 - `eigenvalues`: of `Â*`, a description of its dynamics, not pooled.
-- `diagnostics`: `held` (the blocks held at their values, not profiled),
-  `polish` (per trust-region step: `objective`, `gradient`, the
-  preconditioned gradient norm `√(gᵀM⁻¹g)`, `radius`, `cg` iterations,
-  `accepted`; the last entry is the final point), `cg_iterations` and
-  `cg_residuals` of the information's solves, `negative` (the eigenvalues of
-  the information removed by the projection) and `information_diagonal`
-  (before the projection).
+- `diagnostics`:
+  - `converged`: whether the summary can be used: the polish converged and
+    every column of the information's solve reached `rtol` without a
+    breakdown. A summary that did not converge is not at the mode, or its
+    information is not that of a minimum; [`mean_summary`](@ref) warns.
+  - `status`: how the polish ended: `:converged` (an interior Newton step's
+    decrement below `gtol`), `:floor` (an interior step's predicted decrease
+    at round-off), both converged; `:steps` (the Newton steps ran out),
+    `:stalled` (no step could lower the objective) or `:boundary` (a profiled
+    `Q` or `P0` heading for singularity: its smallest eigenvalue fell below
+    1e-3 of its start or `√eps` of its largest).
+  - `held`: the blocks held at their values, not profiled.
+  - `polish`: per step, `kind` (`:em`, `:newton`, `:final`), `objective`,
+    `gradient` (the norm `√(gᵀM⁻¹g)` in the preconditioner's metric, which
+    can be small far from a mode when `Q` degenerates), `radius`, `cg`
+    iterations and `accepted`; the last entry is the final point.
+  - `cg_iterations`, `cg_residuals` and `cg_breakdown` of the information's
+    solves, one per coefficient.
+  - `hvps`: the Hessian products taken, by the polish and the solves.
+  - `conditioning`: the condition numbers of `Q` and `P0` at the polished
+    point (see [`observed_information_mul`](@ref) on accuracy).
+  - `negative`: the eigenvalues of the information removed by the projection.
+  - `information_diagonal`: before the projection.
 """
 struct MeanSummary{T<:Real}
     names::Vector{String}
@@ -652,13 +763,14 @@ function Base.show(io::IO, ms::MeanSummary)
         ms.objective,
         ", final gradient ",
         last(ms.diagnostics.polish).gradient,
+        ms.diagnostics.converged ? "" : ", not converged",
         ")",
     )
 end
 
 """
     mean_summary(cache, F, U, V; centre, nuisance=(:b, :B, :Q, :x0, :B0),
-                 polish=5, em=10, gtol=1e-6, rtol=1e-6, maxiter=200,
+                 polish=50, em=10, gtol=1e-6, rtol=1e-6, maxiter=200,
                  names=nothing) -> MeanSummary
     mean_summary(lds, y; ux0=nothing, ux=nothing, uy=nothing, centre=nothing,
                  kwargs...) -> MeanSummary
@@ -678,7 +790,8 @@ priors) profiled out:
    trust-region Newton steps (Steihaug–Toint conjugate gradients, preconditioned
    by the complete-data precision; an ECM step stands in for a rejected one),
    stopping at an interior Newton step whose decrement `√(gᵀH⁻¹g)` is below
-   `gtol`. The trace is in `diagnostics.polish`;
+   `gtol`, or when a profiled `Q` or `P0` heads for singularity. The trace is
+   in `diagnostics.polish`, how it ended in `diagnostics.status`;
 2. the score `a = F'Π vec(Â* − Fθ̃)` and the information
    `I = F'ΠF − F'Π (K + Π)⁻¹ ΠF`, `K` the observed information of `vec A` with
    `ψ` profiled: `(K + Π)⁻¹ ΠF` is the `A` block of the solution of
@@ -695,6 +808,16 @@ summary is conditional on them; `b` and `B` are always profiled). By default
 maximiser under the flat prior is singular, which makes the polish and the
 solves ill-conditioned, and realistic fits have far fewer trials than that.
 Name `:P0` to profile it when the trials allow.
+
+Check `diagnostics.converged` before using a summary; a warning is given when
+it is false. The objective has no mode inside the positive definite cone when
+the emission barely sees a latent (a learned loading with more latents than
+the emission's rank, or a column the prior on the loading shrank): with flat
+priors on `Q` and `x0` the polish then drives `Q` towards singularity in that
+direction, and stops with `status = :boundary`. Hold `Q` (and `x0`) for such
+fits. A warning is also given when a profiled `Q` or `P0` has a condition
+number above 1e4 at the polished point, where the information loses accuracy
+(see [`observed_information_mul`](@ref)).
 
 The likelihood is the plug-in one of the cache ([`information_cache`](@ref)):
 conditional on the emission (`Ĥ`, `R`, `d`, `D`) and on `U` and `V`. The
@@ -716,7 +839,7 @@ function mean_summary(
     V::AbstractMatrix;
     centre::AbstractVector,
     nuisance=_DEFAULT_NUISANCE,
-    polish::Int=5,
+    polish::Int=50,
     em::Int=10,
     gtol::Real=1e-6,
     rtol::Real=1e-6,
@@ -731,24 +854,35 @@ function mean_summary(
     d = size(F, 2)
     names_ = names === nothing ? ["theta$(i)" for i in 1:d] : String.(collect(names))
     length(names_) == d || throw(DimensionMismatch("need $d names; got $(length(names_))"))
-    cache, trace = _mean_polish(cache, p; steps=polish, em, gtol=T(gtol))
+    cache, trace, run = _mean_polish(cache, p; steps=polish, em, gtol=T(gtol))
     Ahat = Matrix{T}(cache.lds.state_model.A)
     P = _complete_precision(cache, p)
     zero_ = _zero_direction(cache)
     ΠF = [_apply_Π(p, reshape(view(p.F, :, j), k, k)) for j in 1:d]
     rhs = [merge(zero_, (A=ΠF[j],)) for j in 1:d]
-    X, iters, residuals = _mean_solve(cache, p, P, rhs; rtol=T(rtol), maxiter)
+    X, iters, residuals, breakdown = _mean_solve(cache, p, P, rhs; rtol=T(rtol), maxiter)
     ΠFm = reduce(hcat, (vec(x) for x in ΠF))
     XA = reduce(hcat, (vec(x.A) for x in X))
     information = _sym_part(p.F' * ΠFm .- ΠFm' * XA)
     score = ΠFm' * vec(Ahat .- p.M)
     θ = Vector{T}(centre)
     I_psd, a_psd, negative = _psd_project(information, score)
+    conditioning = _block_conditioning(cache.lds.state_model)
+    profiled = [b for b in (:Q, :P0) if !(b in p.held)]
+    _warn_conditioning(conditioning, profiled; context="mean_summary")
+    reasons = _unconverged_reasons(run.status, residuals, breakdown, rtol)
+    converged = isempty(reasons) && run.status in (:converged, :floor)
+    converged || @warn("mean_summary did not converge: " * join(reasons, "; "))
     diagnostics = (;
+        converged,
+        status=run.status,
         held=[b for b in p.held if haskey(zero_, b)],
         polish=trace,
         cg_iterations=iters,
         cg_residuals=residuals,
+        cg_breakdown=breakdown,
+        hvps=run.hvps + sum(iters; init=0),
+        conditioning,
         negative,
         information_diagonal=diag(information),
     )
@@ -808,7 +942,7 @@ end
 
 """
     laplace_objective(cache, F, U, V, θ; nuisance=(:b, :B, :Q, :x0, :B0),
-                      polish=5, em=10, gtol=1e-6) -> Real
+                      polish=50, em=10, gtol=1e-6) -> Real
 
 The objective of [`mean_summary`](@ref) at its mode for the centre `θ`:
 `min_{A, ψ} −log p(y | A, ψ) + ½ (vec A − Fθ)'Π(vec A − Fθ)`, `Π = V⁻¹ ⊗ U⁻¹`,
@@ -816,6 +950,8 @@ found by the same polish from the cache's point (constants and the Laplace
 approximation's log-determinant left out). The change between two centres,
 against a summary's prediction `aᵀΔ − ½ Δᵀ I Δ` (with the opposite sign: this
 is the negative log-likelihood), is a trust ratio for the summary's quadratic.
+A warning is given when the polish does not converge (see
+[`MeanSummary`](@ref)'s `status`).
 """
 function laplace_objective(
     cache::MarginalCache{T},
@@ -824,11 +960,15 @@ function laplace_objective(
     V::AbstractMatrix,
     θ::AbstractVector;
     nuisance=_DEFAULT_NUISANCE,
-    polish::Int=5,
+    polish::Int=50,
     em::Int=10,
     gtol::Real=1e-6,
 ) where {T<:Real}
     p = _MeanPrior(F, U, V, θ; nuisance)
-    cache, _ = _mean_polish(cache, p; steps=polish, em, gtol=T(gtol))
+    cache, _, run = _mean_polish(cache, p; steps=polish, em, gtol=T(gtol))
+    if !(run.status in (:converged, :floor))
+        reasons = _unconverged_reasons(run.status, T[], Bool[], zero(T))
+        @warn("laplace_objective: the polish did not converge: " * join(reasons, "; "))
+    end
     return _mean_objective(cache, p)
 end

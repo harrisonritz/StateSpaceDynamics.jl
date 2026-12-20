@@ -199,6 +199,34 @@ end
     f0 = SSD._mean_objective(cache0, p0)
     stepped = SSD._recache(cache0, SSD._mean_em_step(cache0, p0))
     @test SSD._mean_objective(stepped, p0) < f0
+
+    #= P0 profiled: its ECM update is the scatter of the first states about the
+    initial mean as updated, or as it is when that mean is held, and the step
+    does not raise f either way. =#
+    s0 = SSD._total_moments(cache0)
+    F0, U0, V0 = p0.F, inv(p0.Ui), inv(p0.Vi)
+    for (nuisance, moved) in (((:b, :B, :Q, :B0, :P0), true), ((:b, :B, :Q, :P0), false))
+        pp = SSD._MeanPrior(F0, U0, V0, [0.3]; nuisance)
+        θn = SSD._mean_em_step(cache0, pp)
+        S0 = if moved
+            shift = s0.r1u * pinv(cache0.data.ux0 * cache0.data.ux0')
+            @test θn.B0 ≈ θ0.B0 .+ shift
+            s0.S0 .- shift * s0.r1u'
+        else
+            @test θn.B0 == θ0.B0
+            s0.S0
+        end
+        @test θn.P0 ≈ (S0 .+ S0') ./ (2s0.n)
+        @test SSD._mean_objective(SSD._recache(cache0, θn), pp) <= f0
+    end
+    # the same with an initial mean x0 held
+    px = SSD._MeanPrior(F, U, V, SSD._mean_centre(kp); nuisance=(:b, :B, :Q, :P0))
+    sx = SSD._total_moments(cache)
+    θx = SSD._mean_em_step(cache, px)
+    @test θx.x0 == θ.x0
+    @test θx.P0 ≈ (sx.S0 .+ sx.S0') ./ (2sx.n)
+    fx = SSD._mean_objective(cache, px)
+    @test SSD._mean_objective(SSD._recache(cache, θx), px) <= fx
 end
 
 @testset "mean summaries: against a dense Laplace" begin
@@ -213,11 +241,24 @@ end
         lds, ys; ux=us, nuisance=(:b, :B, :Q, :x0, :P0), polish=30, gtol=1e-9, rtol=1e-10
     )
     @test isempty(ms.diagnostics.held)
-    @test mean_summary(lds, ys; ux=us, polish=2).diagnostics.held == [:P0]
+    @test ms.diagnostics.converged
+    @test ms.diagnostics.status in (:converged, :floor)
+    @test !any(ms.diagnostics.cg_breakdown)
+    @test ms.diagnostics.hvps >= sum(ms.diagnostics.cg_iterations)
     @test ms.names == ["m", "pair12", "from1to3"]
     @test ms.theta == SSD._mean_centre(kp)
     @test last(ms.diagnostics.polish).gradient < 1e-6
     @test all(<=(1e-10), ms.diagnostics.cg_residuals)
+    # the defaults hold P0 and converge
+    defaults = @test_logs mean_summary(lds, ys; ux=us)
+    @test defaults.diagnostics.held == [:P0]
+    @test defaults.diagnostics.converged
+    # too few Newton steps: not converged, with a warning
+    short = @test_logs (:warn, r"did not converge") mean_summary(
+        lds, ys; ux=us, em=0, polish=1, gtol=1e-12
+    )
+    @test !short.diagnostics.converged
+    @test short.diagnostics.status === :steps
 
     (; F) = mean_design(kp)
     U, V = SSD._mn_covariances(kp)
@@ -314,6 +355,28 @@ end
     again = mean_summary(lds, ys; options...)
     @test again.information == after.information
     @test again.score == after.score
+end
+
+#= A learned loading with more latents than the emission's rank: under flat
+priors on `Q` and `x0` the objective has no mode inside the cone in `Q`, the
+polish follows `Q` towards singularity and stops, and the summary says so. With
+`Q` held the mode is interior. =#
+@testset "mean summaries: a latent the emission does not see" begin
+    rng = StableRNG(63)
+    lds = ms_model(rng; k=4, r=3, p=8, learned=true, smooth=false, latent_scale=0.5)
+    ys, us = ms_data(rng, lds)
+    fit!(lds, ys; ux=us, max_iter=20, progress=false)
+    ms_normalize!(lds, ys, us)
+    ms = @test_logs (:warn, r"heading for singularity") match_mode = :any mean_summary(
+        lds, ys; ux=us
+    )
+    @test !ms.diagnostics.converged
+    @test ms.diagnostics.status === :boundary
+    @test occursin("not converged", sprint(show, ms))
+    held = @test_logs mean_summary(lds, ys; ux=us, nuisance=(:b, :B, :x0))
+    @test held.diagnostics.converged
+    @test held.diagnostics.held == [:Q, :P0]
+    @test held.parameters.Q == lds.state_model.Q
 end
 
 @testset "mean summaries: the projection and what is refused" begin

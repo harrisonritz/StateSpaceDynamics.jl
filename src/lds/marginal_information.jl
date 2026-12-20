@@ -366,7 +366,9 @@ gradient with respect to that array as stored, in its own shape:
 The `Q` and `P0` blocks are symmetric matrices `G` with `dℓ = tr(G dQ)` for
 every symmetric change `dQ`: entry `(i, j)` and `(j, i)` together give the
 derivative along a change of both, so for the free entries of a symmetric
-parameterisation an off-diagonal derivative is `2 G_ij`.
+parameterisation an off-diagonal derivative is `2 G_ij`. They are differences
+of large terms where `Q` (`P0`) is small: their relative error grows with the
+condition number of `Q` (`P0`), to about 1e-5 at 1e6.
 
 `blocks` selects and orders nothing: the result keeps the order above and
 holds the blocks named (default: every block the model has; asking for one it
@@ -697,14 +699,42 @@ function _tangent_bucket(
     return _TangentBucket{T}(trials, Dinv, Lf, V)
 end
 
-# The tangent smoother's state of `cache`, built once (under the cache's lock).
+#= The tangent smoother's state of `cache`, built once. Every call takes the
+cache's lock, also to read it: a read outside the lock would race with the
+first build when two tasks start on one cache, and the lock costs nothing next
+to a product. =#
 function _tangent_state(cache::MarginalCache{T}) where {T<:Real}
-    state = cache.tangent[]
-    state === nothing || return state::_TangentState{T}
     return lock(cache.lock) do
         cache.tangent[] === nothing && (cache.tangent[] = _build_tangent_state(cache))
         return cache.tangent[]::_TangentState{T}
     end
+end
+
+#= The condition numbers of `Q` and `P0`. The score's and the information's
+`Q` and `P0` blocks multiply expected scatters by up to three factors of `Q⁻¹`
+(`P0⁻¹`), and along a direction where `Q` is small the result is a small
+difference of large terms: their relative error grows like `eps · cond³`, about
+1e-6 at a condition number of 1e4 and of order one at 1e6 (`P0` likewise). =#
+const _CONDITION_LIMIT = 1e4
+
+function _block_conditioning(sm::GaussianStateModel)
+    return map((Q=sm.Q, P0=sm.P0)) do X
+        λ = eigvals(Symmetric(Matrix(X)))
+        first(λ) > 0 ? last(λ) / first(λ) : oftype(float(last(λ)), Inf)
+    end
+end
+
+# A warning for each of the blocks named whose condition number is above the limit.
+function _warn_conditioning(conditioning::NamedTuple, blocks; context::AbstractString)
+    for b in (:Q, :P0)
+        (b in blocks && conditioning[b] > _CONDITION_LIMIT) || continue
+        @warn(
+            "$context: $b has condition number $(round(conditioning[b]; sigdigits=3)) " *
+                "(above $(_CONDITION_LIMIT)); its blocks of the information and the " *
+                "score lose accuracy (a relative error of about eps · cond³)"
+        )
+    end
+    return nothing
 end
 
 function _build_tangent_state(cache::MarginalCache{T}) where {T<:Real}
@@ -1018,8 +1048,8 @@ end
     observed_information_mul(cache, vs::AbstractVector) -> Vector
 
 The observed information of the marginal log-likelihood along a direction,
-`−∇²ℓ(θ) v`, exactly, by the tangent of the exact smoother (the user's
-resource §3; docs/dev/group-priors/PLAN.md §2): along `v` the posterior mean of
+`−∇²ℓ(θ) v`, exactly, by the tangent of the exact smoother
+(docs/dev/group-priors/PLAN.md §2): along `v` the posterior mean of
 every trial moves by one block-tridiagonal solve and the posterior covariance
 by the tangent of its factorization and selected inverse (once per trial
 length), and the score's sufficient sums with them; the result is minus the
@@ -1037,7 +1067,14 @@ held (its values are those of the plug-in model).
 
 With a vector of directions the products are spread over Julia's threads (one
 direction per task); set BLAS to one thread for that. The factorizations are
-built on the first call and kept in the cache.
+built on the first call and kept in the cache; several tasks may share a cache.
+
+The `Q` and `P0` parts multiply expected scatters by up to three factors of
+`Q⁻¹` (`P0⁻¹`), so their accuracy falls with the conditioning of `Q` (`P0`):
+a relative error of about `eps · cond³`, near 1e-6 at a condition number of 1e4
+and of order one at 1e6. [`observed_information`](@ref) and
+[`mean_summary`](@ref) warn above 1e4. [`marginal_score`](@ref)'s `Q` and
+`P0` blocks lose accuracy in the same way, more slowly.
 """
 function observed_information_mul(cache::MarginalCache, v::NamedTuple)
     return _information_mul(cache, v)
@@ -1121,7 +1158,7 @@ function _coordinate_value(out::NamedTuple, name)
 end
 
 """
-    observed_information(cache; blocks=nothing) -> (; matrix, names)
+    observed_information(cache; blocks=nothing) -> (; matrix, names, asymmetry, conditioning)
 
 The dense observed information `−∇²ℓ(θ)` of the marginal log-likelihood over
 the blocks named (default: every block the model has), one column per
@@ -1134,8 +1171,14 @@ and the lower triangles of `Q` and `P0`: the coordinate `(:Q, i, j)`, `i ≥ j`,
 stands for the symmetric direction `E_ij + E_ji` (`E_ii` on the diagonal), so
 that `c' matrix c` is the second derivative of `−ℓ` along the direction the
 coefficients `c` make. `names` labels each coordinate, `(:A, i, j)`, `(:b, i)`,
-`(:Q, i, j)`. `matrix` is symmetrized; the products' own asymmetry is at
-round-off.
+`(:Q, i, j)`.
+
+`matrix` is symmetrized. `asymmetry` is `‖M − M'‖ / ‖M‖` of the products as
+computed, before that: round-off (about 1e-15) for a well-conditioned model,
+and larger when `Q` or `P0` is ill-conditioned, where their blocks lose accuracy
+(see [`observed_information_mul`](@ref)). `conditioning` holds the condition
+numbers of `Q` and `P0`. A warning is given when a block named has a condition
+number above 1e4, or when `asymmetry` is above 1e-8.
 """
 function observed_information(cache::MarginalCache{T}; blocks=nothing) where {T<:Real}
     sm = cache.lds.state_model
@@ -1151,5 +1194,13 @@ function observed_information(cache::MarginalCache{T}; blocks=nothing) where {T<
             M[r, c] = _coordinate_value(out, names[r])
         end
     end
-    return (; matrix=_sym_part(M), names)
+    scale = norm(M)
+    asymmetry = scale > 0 ? norm(M .- M') / scale : zero(T)
+    conditioning = _block_conditioning(sm)
+    _warn_conditioning(conditioning, chosen; context="observed_information")
+    asymmetry > 1e-8 && @warn(
+        "observed_information: the products' relative asymmetry is " *
+            "$(round(asymmetry; sigdigits=3)); the matrix is not accurate to more than that"
+    )
+    return (; matrix=_sym_part(M), names, asymmetry, conditioning)
 end
