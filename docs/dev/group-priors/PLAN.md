@@ -396,7 +396,12 @@ summaries are calibrated). `fit_group(...; info_scale = κ)` scales the
 information, `I_s → S I_s S` with `S = blockdiag(κ_g^{−½})`, and sets
 `r_s → S I_s S I_s⁺ r_s`, which keeps each subject's implied estimate where
 it was. A direction that only one half misses is integrated out of the other
-half's estimate (its marginal, `I⁺`), not set to zero. It applies `κ < 1` as well as `κ > 1`. Half the data overstates the
+half's estimate (its marginal, `I⁺`), not set to zero. **Apply only a `κ` above 1**
+(2026-12-20): the halves share the subject's `E_s`, which the summary
+integrates, so their estimates agree by more than the information says
+(`κ` of 0.1 to 0.5 on dynameg's simulated subjects) and a `κ` below 1 must
+not sharpen the summaries. The sentence below, that it applies `κ < 1` too,
+is withdrawn. It applies `κ < 1` as well as `κ > 1`. Half the data overstates the
 full-data error from `Ĥ` and from non-quadratic likelihoods, so the per-trial
 sandwich from `marginal_score(...; per_trial=true)` is reported beside it as a
 cross-check.

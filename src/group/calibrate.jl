@@ -43,6 +43,14 @@ counts them. `statistic` and `dof` are groups × subjects.
 Half the trials overstate the error of the full data from what the summaries
 hold fixed and from likelihoods that are not quadratic, so `kappa` is an upper
 guide rather than an estimate of the full-data ratio.
+
+A `kappa` below 1 is not evidence that the summaries claim too little. The
+halves share whatever a summary integrates over beside the data's noise: for
+[`mean_summary`](@ref) the deviation of `A` from its mean, one draw per
+subject, whose uncertainty the information holds and no split of the trials
+can show. Their estimates then agree by more than the information says
+(`kappa` of 0.1 to 0.5 on simulated subjects). Scale the information only by a
+`kappa` above 1.
 """
 function calibrate_summaries(halves_A, halves_B; groups=nothing, rtol::Real=1e-8)
     length(halves_A) == length(halves_B) ||
