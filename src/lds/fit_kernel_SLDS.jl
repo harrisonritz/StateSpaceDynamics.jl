@@ -154,6 +154,14 @@ function regime_priors(
     prior::KernelMNPrior{T,PU,PV}, K::Int; shared::Bool=true
 ) where {T,PU,PV}
     K >= 1 || throw(ArgumentError("K must be at least 1"))
+    # a given prior (`set_given_prior!`) is for one LDS: the regimes' coupled
+    # update of a shared mean does not take it
+    prior.given === nothing || throw(
+        ArgumentError(
+            "a prior with a given prior on its mean (set_given_prior!) cannot be " *
+            "copied to the regimes of a switching model; clear it first",
+        ),
+    )
     shared || return [deepcopy(prior) for _ in 1:K]
     return [
         KernelMNPrior{T,PU,PV}(
@@ -172,6 +180,9 @@ function regime_priors(
             prior.posterior,
             copy(prior.excess),
             prior.iteration,
+            nothing,
+            prior.m_var,
+            copy(prior.m_cov),
         ) for _ in 1:K
     ]
 end
