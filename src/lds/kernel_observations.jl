@@ -90,6 +90,15 @@ end
 # Model plumbing
 # ----------------------------------------------------------------------------
 
+# The emission's parameter names, for `tied_params` (only a switching model takes
+# them, whose regimes share these emissions already; see `shared_emission_slds`).
+function _param_group(::StructuredGaussianObservationModel, name::Symbol)
+    name in (:C, :d, :D) && return :C
+    name === :R && return :R
+    return nothing
+end
+_valid_param_names(::StructuredGaussianObservationModel) = ":C, :d, :D, :R"
+
 function _extract_obs_params(om::StructuredGaussianObservationModel)
     return (C=om.C, R=om.R, d=om.d, D=om.D)
 end
@@ -353,28 +362,35 @@ function _loading_statistics(lds::_StructuredLDS{T}, suf::SufficientStatistics{T
 end
 
 """
-    _update_loading!(lds, suf)
+    _update_loading!(lds, suf[, state_models])
 
 The emission's loading and `[d D]` given `R`: `q(H)` under the kernel prior (or
 the maximiser without one), `C = Φ Ĥ`, and then `[d D]` from their own normal
 equations given `C`.
+
+`state_models` are the state models whose kernel priors are seen through the
+loading (default: `lds`'s own). A switching model whose regimes share the
+emission passes every regime's: without a prior on the loading, its polish then
+has each regime's projected prior terms, and every regime's priors follow the
+new loading.
 """
-function _update_loading!(lds::_StructuredLDS{T}, suf::SufficientStatistics{T}) where {T}
+function _update_loading!(
+    lds::_StructuredLDS{T}, suf::SufficientStatistics{T}, sms=(lds.state_model,)
+) where {T}
     om = lds.obs_model
     k = lds.latent_dim
     Sxx, Sxx_c, Sxy_c = _loading_statistics(lds, suf)
     A1, weighted = _basis_precision(om)
     rhs = weighted * Sxy_c'                                       # Φ'R⁻¹Syx_c
     prior = om.prior
-    kq, ka, kb = _projected_q_prior(lds), _projected_a_prior(lds), _projected_b_prior(lds)
     if prior === nothing
         H = if om.H_mask === nothing
             (Symmetric(A1) \ rhs) / Symmetric(Sxx_c)
         else
             _masked_loading(om.H_mask, A1, rhs, Sxx_c)
         end
-        if kq !== nothing || ka !== nothing || kb !== nothing
-            H = _polish_loading(lds, kq, ka, H, A1, rhs, Sxx_c; kb)
+        if any(sm -> _has_projected_priors(sm), sms)
+            H = _polish_loading(om, sms, H, A1, rhs, Sxx_c)
         end
     else
         q = _loading_posterior(kernel_covariance(prior), A1, rhs, Sxx_c, Sxx)
@@ -388,9 +404,14 @@ function _update_loading!(lds::_StructuredLDS{T}, suf::SufficientStatistics{T}) 
     copyto!(om.d, view(V, :, 1))
     lds.uy_dim > 0 && copyto!(om.D, view(V, :, 2:(1 + lds.uy_dim)))
     if !_latent_coordinates(om)
-        kq === nothing || _set_loading!(kq, H)
-        ka === nothing || (ka.loading = Matrix{T}(H))
-        kb === nothing || (kb.loading = Matrix{T}(H))
+        for sm in sms
+            kq, ka, kb = _projected_q_prior(sm),
+            _projected_a_prior(sm),
+            _projected_b_prior(sm)
+            kq === nothing || _set_loading!(kq, H)
+            ka === nothing || (ka.loading = Matrix{T}(H))
+            kb === nothing || (kb.loading = Matrix{T}(H))
+        end
     end
     return nothing
 end
@@ -399,15 +420,25 @@ end
 # A kernel prior on Q seen through the learned loading
 # ----------------------------------------------------------------------------
 
-function _projected_q_prior(lds::_StructuredLDS)
-    prior = lds.state_model.Q_prior
+_projected_q_prior(lds::_StructuredLDS) = _projected_q_prior(lds.state_model)
+function _projected_q_prior(sm)
+    prior = sm.Q_prior
     return prior isa KernelIWPrior && _is_projected(prior) ? prior : nothing
 end
 
-function _projected_b_prior(lds::_StructuredLDS)
-    prior = lds.state_model.B_prior
+_projected_b_prior(lds::_StructuredLDS) = _projected_b_prior(lds.state_model)
+function _projected_b_prior(sm)
+    prior = sm.B_prior
     ok = prior isa KernelInputPrior && _input_projected(prior) && !isempty(prior.mean)
     return ok ? prior : nothing
+end
+
+# Whether a state model has a kernel prior whose term in the bound involves the
+# loading (and so enters its polish).
+function _has_projected_priors(sm)
+    return _projected_q_prior(sm) !== nothing ||
+           _projected_a_prior(sm) !== nothing ||
+           _projected_b_prior(sm) !== nothing
 end
 
 """
@@ -437,8 +468,9 @@ function _projected_input_term(
     return value, grad
 end
 
-function _projected_a_prior(lds::_StructuredLDS)
-    prior = lds.state_model.A_prior
+_projected_a_prior(lds::_StructuredLDS) = _projected_a_prior(lds.state_model)
+function _projected_a_prior(sm)
+    prior = sm.A_prior
     ok = prior isa KernelMNPrior && !isempty(prior.loading) && prior.posterior !== nothing
     return ok ? prior : nothing
 end
@@ -547,16 +579,34 @@ function _projected_loading_term(
 end
 
 """
+    _polish_loading(om, state_models, H, A1, rhs, Sxx_c) -> H
+
+With kernel priors on `Q`, `A` and/or `B` projected through the loading (those of
+every state model in `state_models`: one for an LDS, each regime's for a
+switching model sharing the emission), the loading's part of the bound is
+`tr(H'rhs) − ½ tr(H'A1 H Sxx_c)` (`[d D]` profiled out, `R` held) plus those
+priors' terms in `H`. Starting from the better of the current loading and the
+closed-form `H` (the first term's maximiser), at most `loading_iters` (the first
+`Q` prior's, else 20) L-BFGS steps on the sum; the result is never worse than the
+current loading, so the bound does not decrease.
+
     _polish_loading(lds, kq, ka, H, A1, rhs, Sxx_c; kb=nothing) -> H
 
-With kernel priors on `Q` (`kq`), `A` (`ka`) and/or `B` (`kb`) projected through the
-loading, the loading's part of the bound is `tr(H'rhs) − ½ tr(H'A1 H Sxx_c)`
-(`[d D]` profiled out, `R` held) plus those priors' terms in `H`. Starting from
-the better of the current loading and the closed-form `H` (the first term's
-maximiser), at most `loading_iters` (`kq`'s, else 20) L-BFGS steps on the sum;
-the result is never worse than the current loading, so the bound does not
-decrease.
+The same for an LDS, with the priors given (`nothing` for none) and `E[Q⁻¹]`
+its `Q`'s.
 """
+function _polish_loading(
+    om::StructuredGaussianObservationModel{T},
+    sms,
+    H_closed::AbstractMatrix{T},
+    A1::AbstractMatrix{T},
+    rhs::AbstractMatrix{T},
+    Sxx_c::AbstractMatrix{T},
+) where {T<:Real}
+    terms = [_loading_terms(sm) for sm in sms]
+    return _polish_loading_terms(om, terms, H_closed, A1, rhs, Sxx_c)
+end
+
 function _polish_loading(
     lds::_StructuredLDS{T},
     kq::Union{Nothing,KernelIWPrior{T}},
@@ -567,39 +617,45 @@ function _polish_loading(
     Sxx_c::AbstractMatrix{T};
     kb::Union{Nothing,KernelInputPrior{T}}=nothing,
 ) where {T<:Real}
-    om = lds.obs_model
-    if kb !== nothing
-        Fs = [cholesky(Symmetric(kernel_covariance(p))) for p in kb.priors]
-    end
-    if kq !== nothing
-        Fz = cholesky(Symmetric(kernel_covariance(kq.prior)))
-        P = _symmetric_inverse(lds.state_model.Q)
-    end
-    if ka !== nothing
-        FU = cholesky(Symmetric(kernel_covariance(ka.rows)))
-        FV = cholesky(Symmetric(kernel_covariance(ka.cols)))
-    end
-    iters = kq === nothing ? 20 : kq.loading_iters
+    terms = [_loading_terms(kq, ka, kb, lds.state_model.Q)]
+    return _polish_loading_terms(lds.obs_model, terms, H_closed, A1, rhs, Sxx_c)
+end
+
+# The polish of `_polish_loading` over the priors' terms (`_loading_terms`).
+function _polish_loading_terms(
+    om::StructuredGaussianObservationModel{T},
+    terms,
+    H_closed::AbstractMatrix{T},
+    A1::AbstractMatrix{T},
+    rhs::AbstractMatrix{T},
+    Sxx_c::AbstractMatrix{T},
+) where {T<:Real}
+    kq1 = findfirst(t -> t.kq !== nothing, terms)
+    iters = kq1 === nothing ? 20 : terms[kq1].kq.loading_iters
     shape = size(H_closed)
     function objective!(grad, h)
         H = reshape(h, shape)
         AHS = A1 * H * Sxx_c
         value = dot(H, rhs) - dot(H, AHS) / 2
         slope = rhs .- AHS
-        if kq !== nothing
-            g, ∂g = _projected_loading_term(H, Fz, P, kq.dof, kq.projection)
-            value += g
-            slope .+= ∂g
-        end
-        if ka !== nothing
-            g, ∂g = _projected_dynamics_term(H, ka, FU, FV)
-            value += g
-            slope .+= ∂g
-        end
-        if kb !== nothing
-            g, ∂g = _projected_input_term(H, kb, Fs)
-            value += g
-            slope .+= ∂g
+        for term in terms
+            if term.kq !== nothing
+                g, ∂g = _projected_loading_term(
+                    H, term.Fz, term.P, term.kq.dof, term.kq.projection
+                )
+                value += g
+                slope .+= ∂g
+            end
+            if term.ka !== nothing
+                g, ∂g = _projected_dynamics_term(H, term.ka, term.FU, term.FV)
+                value += g
+                slope .+= ∂g
+            end
+            if term.kb !== nothing
+                g, ∂g = _projected_input_term(H, term.kb, term.Fs)
+                value += g
+                slope .+= ∂g
+            end
         end
         om.H_mask === nothing || (slope[.!om.H_mask] .= 0)
         grad === nothing || (grad .= .-vec(slope))
@@ -629,6 +685,27 @@ function _polish_loading(
     h = Optim.minimizer(result)
     (all(isfinite, h) && Optim.minimum(result) <= values[best]) || return candidates[best]
     return reshape(h, shape)
+end
+
+# One state model's projected priors and the factors their terms in the polish
+# hold fixed: the kernels' covariances (at the current weights) and `E[Q⁻¹]`.
+function _loading_terms(sm)
+    return _loading_terms(
+        _projected_q_prior(sm), _projected_a_prior(sm), _projected_b_prior(sm), sm.Q
+    )
+end
+
+function _loading_terms(kq, ka, kb, Q)
+    Fs = if kb === nothing
+        nothing
+    else
+        [cholesky(Symmetric(kernel_covariance(p))) for p in kb.priors]
+    end
+    Fz = kq === nothing ? nothing : cholesky(Symmetric(kernel_covariance(kq.prior)))
+    P = kq === nothing ? nothing : _symmetric_inverse(Q)
+    FU = ka === nothing ? nothing : cholesky(Symmetric(kernel_covariance(ka.rows)))
+    FV = ka === nothing ? nothing : cholesky(Symmetric(kernel_covariance(ka.cols)))
+    return (; kq, ka, kb, Fz, P, FU, FV, Fs)
 end
 
 """

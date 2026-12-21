@@ -6,7 +6,8 @@ scale-correlation structure, the weights' L-BFGS, the structured E- and
 M-steps), and a caller that starts a fresh Julia process per fit pays that
 compilation every time. A tiny fit of each kind here caches those methods in
 the package image. Dense and sparse correlation factors, a joint tree, both
-gauges, inputs and a held-out score are covered.
+gauges, inputs, a held-out score and a switching model sharing the emission
+are covered.
 =============================================================================#
 
 @setup_workload begin
@@ -113,5 +114,38 @@ gauges, inputs and a held-out score are covered.
         end
         plain = ConstrainedGaussianObservationModel(; basis=Φ, H, R=Matrix(1.0I, p, p))
         fit!(LinearDynamicalSystem(state(), plain), y; ux=u, max_iter=2, progress=false)
+
+        # A switching model whose regimes share the emission, with priors on each
+        # regime's Q and A (shared weights).
+        fresh() = KernelPrior([
+            Kernel(G .* sqrt.(v)'; name="depth", type=:cortex, factor=true),
+            Kernel(nuisance; name="I", type=:nuisance),
+        ])
+        regimes = [
+            GaussianStateModel(;
+                A=Matrix(a * I, k, k),
+                Q=Matrix(0.1I, k, k),
+                b=zeros(k),
+                B=0.1 .* randn(rng, k, q),
+                x0=zeros(k),
+                P0=Matrix(1.0I, k, k),
+            ) for a in (0.5, 0.9)
+        ]
+        kqs = regime_priors(KernelIWPrior(fresh(); weight_iters=5), 2)
+        kas = regime_priors(KernelMNPrior(fresh(), fresh(); weight_iters=5), 2)
+        for (sm, kq, ka) in zip(regimes, kqs, kas)
+            sm.Q_prior, sm.A_prior = kq, ka
+        end
+        om = ConstrainedKernelGaussianObservationModel(;
+            basis=Φ,
+            prior=fresh(),
+            C=Φ * H,
+            R=Matrix(1.0I, p, p),
+            gauge=:moment,
+            weight_iters=5,
+        )
+        slds = shared_emission_slds(om, regimes; A=[0.9 0.1; 0.1 0.9], πₖ=[0.5, 0.5])
+        fit!(slds, y; ux=u, max_iter=2, progress=false, start_rounds=2, y_test=y, ux_test=u)
+        kernel_weights(slds)
     end
 end

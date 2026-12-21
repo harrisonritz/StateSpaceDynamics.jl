@@ -37,6 +37,18 @@ fit!(lds::LinearDynamicalSystem{T,S,O}, y::StateSpaceDynamics.Observations{T}) w
 loglikelihood(lds::LinearDynamicalSystem{T,SM,OM}, y::StateSpaceDynamics.Observations{T}) where {T<:Real,SM<:GaussianStateModel{T},OM<:StructuredGaussianObservationModel{T}}
 ```
 
+A switching LDS whose regimes share one of these emissions, with kernel priors
+on each regime's dynamics (see
+[A shared constrained or kernel-prior emission](@ref slds-shared-emission)):
+
+```@docs
+shared_emission_slds
+regime_priors
+kernel_priors
+fit!(slds::SLDS{T,S,O}, y::Union{AbstractMatrix{T},AbstractArray{T,3},AbstractVector{<:AbstractMatrix{T}}}) where {T<:Real,S<:GaussianStateModel{T},O<:StructuredGaussianObservationModel{T}}
+loglikelihood(slds::StateSpaceDynamics._StructuredSLDS, y)
+```
+
 The prior and its weights, usable on their own to fit kernels to a second
 moment:
 

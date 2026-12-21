@@ -87,6 +87,7 @@ include("lds/affine_gauge.jl")
 include("lds/nuisance_block.jl")      # a held nuisance block beside a Gaussian LDS
 include("lds/fit_SLDS.jl")
 include("lds/fit_slds_spline.jl")       # ... and for a warped emission in an SLDS
+include("lds/fit_kernel_SLDS.jl")       # ... and for a constrained or kernel-prior emission shared by its regimes
 
 # Inverse-LQR M-step + driver glue. After the drivers, since it specialises
 # their `estep!` / `elbo!` / `mstep!` / `fit!` hooks.
@@ -137,6 +138,7 @@ export kernel_unit_steps
 export ConstrainedGaussianObservationModel, KernelGaussianObservationModel
 export ConstrainedKernelGaussianObservationModel, StructuredGaussianObservationModel
 export LoadingPosterior, emission_posterior
+export shared_emission_slds, regime_priors, kernel_priors
 export NuisanceBlock, NuisanceLDS, NuisanceNoisePrior, NuisanceDynamicsPrior, joint_model, nuisance_cross
 
 # Group priors across fits (docs/dev/group-priors/PLAN.md)
