@@ -434,8 +434,14 @@ end
     r, k = 3, 5
     Φ, H, truth = kd_system(rng; r, k)
     y = rand(rng, truth, fill(20, 4))[2]
-    prior = kd_prior(rng, r; latent_scale=0.05, start_rounds=2, weight_iters=4,
-                     mean_basis=kd_network_basis(r))
+    prior = kd_prior(
+        rng,
+        r;
+        latent_scale=0.05,
+        start_rounds=2,
+        weight_iters=4,
+        mean_basis=kd_network_basis(r),
+    )
     lds = kd_model(rng, Φ, H; learned=true, A_prior=prior)
     T = Matrix(Diagonal(range(0.7, 1.4; length=k)))
     Ti = inv(T)

@@ -143,18 +143,30 @@ struct NuisanceNoisePrior{T<:Real}
     start_count::T
 end
 
-function NuisanceNoisePrior(; Q::AbstractMatrix{T}, x0::AbstractVector, P0::AbstractMatrix,
-    count::Real, start_count::Real=count) where {T<:Real}
+function NuisanceNoisePrior(;
+    Q::AbstractMatrix{T},
+    x0::AbstractVector,
+    P0::AbstractMatrix,
+    count::Real,
+    start_count::Real=count,
+) where {T<:Real}
     (count > 0 && start_count > 0) ||
         throw(ArgumentError("the nuisance prior's counts must be positive"))
     (isposdef(Symmetric(Matrix(Q))) && isposdef(Symmetric(Matrix(P0)))) ||
         throw(ArgumentError("the nuisance prior's Q and P0 must be positive definite"))
-    return NuisanceNoisePrior{T}(Matrix{T}(Q), Vector{T}(x0), Matrix{T}(P0), T(count), T(start_count))
+    return NuisanceNoisePrior{T}(
+        Matrix{T}(Q), Vector{T}(x0), Matrix{T}(P0), T(count), T(start_count)
+    )
 end
 
 function NuisanceNoisePrior(block::NuisanceBlock; count::Real, start_count::Real=count)
-    return NuisanceNoisePrior(; Q=block.scale .* block.Q, x0=block.x0,
-        P0=block.scale .* block.P0, count, start_count)
+    return NuisanceNoisePrior(;
+        Q=block.scale .* block.Q,
+        x0=block.x0,
+        P0=block.scale .* block.P0,
+        count,
+        start_count,
+    )
 end
 
 function Base.convert(::Type{NuisanceNoisePrior{T}}, p::NuisanceNoisePrior) where {T<:Real}
@@ -194,11 +206,14 @@ struct NuisanceDynamicsPrior{T<:Real}
     count::T
 end
 
-function NuisanceDynamicsPrior(; A::AbstractMatrix{T}, b::AbstractVector,
-    moment::AbstractMatrix, count::Real) where {T<:Real}
+function NuisanceDynamicsPrior(;
+    A::AbstractMatrix{T}, b::AbstractVector, moment::AbstractMatrix, count::Real
+) where {T<:Real}
     m = size(A, 1)
     (size(A) == (m, m) && length(b) == m && size(moment) == (m + 1, m + 1)) || throw(
-        DimensionMismatch("the dynamics prior needs A m × m, b of length m and a moment (m + 1) × (m + 1)"),
+        DimensionMismatch(
+            "the dynamics prior needs A m × m, b of length m and a moment (m + 1) × (m + 1)",
+        ),
     )
     count > 0 || throw(ArgumentError("the dynamics prior's count must be positive"))
     M = Matrix{T}(Symmetric(Matrix{T}(moment)))
@@ -211,7 +226,9 @@ function NuisanceDynamicsPrior(block::NuisanceBlock; moment::AbstractMatrix, cou
     return NuisanceDynamicsPrior(; A=block.A, b=block.b, moment, count)
 end
 
-function Base.convert(::Type{NuisanceDynamicsPrior{T}}, p::NuisanceDynamicsPrior) where {T<:Real}
+function Base.convert(
+    ::Type{NuisanceDynamicsPrior{T}}, p::NuisanceDynamicsPrior
+) where {T<:Real}
     return NuisanceDynamicsPrior{T}(p.A, p.b, p.moment, p.count)
 end
 
@@ -287,22 +304,30 @@ function NuisanceLDS(
 ) where {T<:Real}
     if dynamics_prior !== nothing
         noise_prior === nothing && throw(
-            ArgumentError("a dynamics prior goes with a noise prior (the block's Q is fitted with its A)"),
+            ArgumentError(
+                "a dynamics prior goes with a noise prior (the block's Q is fitted with its A)",
+            ),
         )
         size(dynamics_prior.A) == size(block.A) ||
             throw(DimensionMismatch("the dynamics prior is not the block's size"))
         fit_cross && throw(
-            ArgumentError("fitted nuisance dynamics are not supported with a fitted cross block"),
+            ArgumentError(
+                "fitted nuisance dynamics are not supported with a fitted cross block"
+            ),
         )
     end
     if noise_prior !== nothing
         fit_scale && throw(
-            ArgumentError("fit either the block's scale or its noise (noise_prior), not both"),
+            ArgumentError(
+                "fit either the block's scale or its noise (noise_prior), not both"
+            ),
         )
         size(noise_prior.Q) == size(block.Q) ||
             throw(DimensionMismatch("the noise prior is not the block's size"))
         isempty(signal.state_model.B0) || throw(
-            ArgumentError("a fitted nuisance start is not supported with initial-state inputs (B0)"),
+            ArgumentError(
+                "a fitted nuisance start is not supported with initial-state inputs (B0)",
+            ),
         )
     end
     signal isa _NuisanceSignal{T} || throw(
@@ -602,11 +627,16 @@ function _update_nuisance_noise!(
     x0 = (prior.start_count .* prior.x0 .+ z1) ./ (prior.start_count + suf.init_n)
     scatter = suf.init_yy[][n, n] .- x0 * z1' .- z1 * x0' .+ suf.init_n .* (x0 * x0')
     δ = x0 .- prior.x0
-    P0 = (prior.start_count .* (prior.P0 .+ δ * δ') .+ scatter) ./
-         (prior.start_count + suf.init_n)
+    P0 =
+        (prior.start_count .* (prior.P0 .+ δ * δ') .+ scatter) ./
+        (prior.start_count + suf.init_n)
     Q, P0 = (Q .+ Q') ./ 2, (P0 .+ P0') ./ 2
-    (all(isfinite, Q) && isposdef(Symmetric(Q)) && all(isfinite, P0) &&
-     isposdef(Symmetric(P0))) || return nothing
+    (
+        all(isfinite, Q) &&
+        isposdef(Symmetric(Q)) &&
+        all(isfinite, P0) &&
+        isposdef(Symmetric(P0))
+    ) || return nothing
     if dynamics !== nothing
         nb.A .= view(W, :, 1:m)
         nb.b .= view(W, :, m + 1)
@@ -932,8 +962,11 @@ end
 # The held-out monitor's hooks.
 function _param_snapshot(model::NuisanceLDS)
     nb = model.block
-    return (_param_snapshot(model.signal), copy(model.cross),
-        (nb.scale, copy(nb.Q), copy(nb.x0), copy(nb.P0), copy(nb.A), copy(nb.b)))
+    return (
+        _param_snapshot(model.signal),
+        copy(model.cross),
+        (nb.scale, copy(nb.Q), copy(nb.x0), copy(nb.P0), copy(nb.A), copy(nb.b)),
+    )
 end
 
 function _restore_params!(model::NuisanceLDS, snap::Tuple{Any,Any,Any})

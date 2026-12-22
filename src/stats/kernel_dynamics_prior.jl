@@ -319,7 +319,7 @@ end
 function _mn_latent_ridge(kp::KernelMNPrior{T}, k=size(kp.loading, 2)) where {T<:Real}
     (kp.latent_scale == 0 || k == 0) && return nothing
     if kp.latent_ridge === nothing
-        kp.latent_ridge = Matrix{T}(kp.latent_scale * I, k, k)
+        kp.latent_ridge = Matrix(Diagonal(fill(kp.latent_scale, k)))
     end
     return kp.latent_ridge
 end
@@ -341,7 +341,7 @@ end
 # current loading's).
 function _mn_mean(kp::KernelMNPrior{T}, cols=nothing) where {T<:Real}
     k = _mn_dim(kp)
-    M = Matrix{T}(kp.m * I, k, k)
+    M = Matrix(Diagonal(fill(kp.m, k)))
     mb = kp.mean_basis
     mb === nothing && return M
     a, b = cols === nothing ? _mean_columns(kp) : cols
@@ -807,7 +807,7 @@ function _seed_weights!(prior::KernelPrior{T}, state, what) where {T<:Real}
                 current = getfield(tree, f)
                 size(current) == size(value) ||
                     throw(DimensionMismatch("the saved $what tree's $f has another size"))
-                setfield!(tree, f, convert(typeof(current), value))
+                setproperty!(tree, f, value)
             end
         end
     end

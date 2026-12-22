@@ -581,8 +581,13 @@ end
     function tree(df)
         t = only(
             KHSSD._build_trees(
-                Float64, labels, Dict(:scale => 1), ();
-                sd_prior=nothing, root_sd=nothing, lkj_eta=2.0,
+                Float64,
+                labels,
+                Dict(:scale => 1),
+                ();
+                sd_prior=nothing,
+                root_sd=nothing,
+                lkj_eta=2.0,
                 type_df=Dict(:scale => df),
             ),
         )
@@ -606,8 +611,14 @@ end
     g2 = tree(Inf)
     @test g2.sds ≈ gauss.sds && g2.node_mean ≈ gauss.node_mean
     @test_throws ArgumentError KHSSD._build_trees(
-        Float64, labels, Dict(:scale => 0), ();
-        sd_prior=nothing, root_sd=nothing, lkj_eta=2.0, type_df=Dict(:scale => 3.0),
+        Float64,
+        labels,
+        Dict(:scale => 0),
+        ();
+        sd_prior=nothing,
+        root_sd=nothing,
+        lkj_eta=2.0,
+        type_df=Dict(:scale => 3.0),
     )
 end
 
@@ -621,11 +632,19 @@ end
     w[12] += 3.0
     labels = [KHSSD.WeightLabel("u$i", :scale, nothing, "u$i", :log) for i in 1:n]
     names = ["u$i" for i in 1:n]
-    spec = (; kernels=["near" => (names, reshape(K, 1, n, n))], kernel_types=["near" => [:scale]])
+    spec = (;
+        kernels=["near" => (names, reshape(K, 1, n, n))], kernel_types=["near" => [:scale]]
+    )
     fits = map((Inf, 3.0)) do df
         trees = KHSSD._build_trees(
-            Float64, labels, Dict(:scale => 1), ();
-            sd_prior=(0.5, 4.0), root_sd=3.0, lkj_eta=2.0, type_df=Dict(:scale => df),
+            Float64,
+            labels,
+            Dict(:scale => 1),
+            ();
+            sd_prior=(0.5, 4.0),
+            root_sd=3.0,
+            lkj_eta=2.0,
+            type_df=Dict(:scale => df),
         )
         t = only(trees)
         KHSSD._attach_unit_structure!(trees, labels, spec)

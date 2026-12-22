@@ -21,7 +21,8 @@ scale) per unit gives
 =============================================================================#
 
 const _SPECTRUM_PARAMS = Dict(
-    :matern => [:log_range], :field => [:log_range, :log_gamma],
+    :matern => [:log_range],
+    :field => [:log_range, :log_gamma],
     :field_matern => [:log_range, :log_gamma],
 )
 
@@ -46,14 +47,14 @@ end
 function SurfaceSpectrum(
     kind::Symbol; alpha::Real=2.0, omega=[0.0], weight=[1.0], lam_max::Real=Inf
 )
-    haskey(_SPECTRUM_PARAMS, kind) || throw(
-        ArgumentError("kind must be :matern, :field or :field_matern; got :$kind")
-    )
+    haskey(_SPECTRUM_PARAMS, kind) ||
+        throw(ArgumentError("kind must be :matern, :field or :field_matern; got :$kind"))
     T = float(promote_type(typeof(alpha), eltype(omega), eltype(weight)))
     alpha > 0 || throw(ArgumentError("alpha must be positive"))
-    kind === :matern && alpha <= 1 && !isfinite(lam_max) && throw(
-        ArgumentError("alpha = $alpha ≤ 1: the Matérn tail diverges, give lam_max")
-    )
+    kind === :matern &&
+        alpha <= 1 &&
+        !isfinite(lam_max) &&
+        throw(ArgumentError("alpha = $alpha ≤ 1: the Matérn tail diverges, give lam_max"))
     length(omega) == length(weight) && !isempty(omega) ||
         throw(DimensionMismatch("omega and weight need one value per node"))
     all(>=(0), omega) && all(>=(0), weight) && sum(weight) > 0 ||
@@ -69,8 +70,9 @@ _c_alpha(alpha::Real) = alpha > 1 ? 8 * (alpha - 1) : one(alpha)
 
 # `s` (N) at the eigenvalues `lam` for one parameter row `p`, and with `grad` its
 # derivatives `ds` (N × n_params).
-function _spectrum(s::SurfaceSpectrum{T}, lam::AbstractVector, p::AbstractVector;
-                   grad::Bool=false) where {T<:Real}
+function _spectrum(
+    s::SurfaceSpectrum{T}, lam::AbstractVector, p::AbstractVector; grad::Bool=false
+) where {T<:Real}
     N = length(lam)
     ell = exp(p[1])
     out = zeros(T, N)
@@ -140,7 +142,9 @@ function _atan_ratio(X::Real, b::Real)
 end
 
 # Weyl's tail `t` and `∂t/∂p` (n_params) for one parameter row.
-function _spectrum_tail(s::SurfaceSpectrum{T}, lam_n::Real, p::AbstractVector) where {T<:Real}
+function _spectrum_tail(
+    s::SurfaceSpectrum{T}, lam_n::Real, p::AbstractVector
+) where {T<:Real}
     top = s.lam_max
     n_p = length(p)
     dt = zeros(T, n_p)
@@ -159,8 +163,11 @@ function _spectrum_tail(s::SurfaceSpectrum{T}, lam_n::Real, p::AbstractVector) w
                 a = 1 - om^2 / gam^2
                 b = 2 * om / gam
                 F0, X0, B0 = _atan_ratio(a + r2 * lam_n, b)
-                F1, X1, B1 = isfinite(top) ? _atan_ratio(a + r2 * top, b) :
-                             (zero(T), zero(T), zero(T))
+                F1, X1, B1 = if isfinite(top)
+                    _atan_ratio(a + r2 * top, b)
+                else
+                    (zero(T), zero(T), zero(T))
+                end
                 tq = (F0 - F1) / r2
                 t += wq * tq
                 top_l = isfinite(top) ? r2 * top : zero(T)

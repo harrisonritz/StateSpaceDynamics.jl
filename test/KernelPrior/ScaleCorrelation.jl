@@ -775,12 +775,24 @@ end
 const SC_SPECTRAL_CASES = [
     (SCSSD.SurfaceSpectrum(:matern; alpha=2.0), [log(0.016)], [:log_range], nothing),
     (SCSSD.SurfaceSpectrum(:matern; alpha=3.0), [log(0.016)], Symbol[], :log_range),
-    (SCSSD.SurfaceSpectrum(:field; omega=2π .* [5.0, 20.0, 35.0], weight=ones(3)),
-     [log(0.02), log(60.0)], [:log_range, :log_gamma], nothing),
-    (SCSSD.SurfaceSpectrum(:field; omega=2π .* [5.0, 20.0, 35.0], weight=ones(3)),
-     [log(0.02), log(60.0)], [:log_gamma], :log_range),
-    (SCSSD.SurfaceSpectrum(:field_matern; omega=2π .* [5.0, 20.0], weight=[1.0, 2.0]),
-     [log(0.02), log(60.0)], [:log_gamma], :log_range),
+    (
+        SCSSD.SurfaceSpectrum(:field; omega=2π .* [5.0, 20.0, 35.0], weight=ones(3)),
+        [log(0.02), log(60.0)],
+        [:log_range, :log_gamma],
+        nothing,
+    ),
+    (
+        SCSSD.SurfaceSpectrum(:field; omega=2π .* [5.0, 20.0, 35.0], weight=ones(3)),
+        [log(0.02), log(60.0)],
+        [:log_gamma],
+        :log_range,
+    ),
+    (
+        SCSSD.SurfaceSpectrum(:field_matern; omega=2π .* [5.0, 20.0], weight=[1.0, 2.0]),
+        [log(0.02), log(60.0)],
+        [:log_gamma],
+        :log_range,
+    ),
 ]
 
 @testset "scale-correlation: a spectral family" begin
@@ -794,9 +806,14 @@ const SC_SPECTRAL_CASES = [
         (U1, l1), (U2, l2) = sc_modes(rng, 7), sc_modes(rng, 7)
         o1, o2 = [1, 1, 2, 2, 2, 3, 3], [3, 4, 4, 4, 5, 5, 5]
         fam = SCSSD.SpectralCorrelationFamily(
-            [(c1, o1, U1, l1), (c2, o2, U2, l2)], spec; type=:surf,
-            names=["u1", "u2", "u3", "u4", "u5"], groups=["a", "a", "b", "b", "b"],
-            start, free, per_unit,
+            [(c1, o1, U1, l1), (c2, o2, U2, l2)],
+            spec;
+            type=:surf,
+            names=["u1", "u2", "u3", "u4", "u5"],
+            groups=["a", "a", "b", "b", "b"],
+            start,
+            free,
+            per_unit,
         )
         sc = ScaleCorrelation(G, v, block; names=["b1", "b2", "b3"], families=[fam])
         labels = SCSSD._structure_labels(sc)
@@ -815,7 +832,9 @@ const SC_SPECTRAL_CASES = [
         for (part, b) in zip(sc.spectral, fam.blocks)
             P, uniform = SCSSD._part_params(part, φ)
             row = uniform ? ones(Int, length(b.owner)) : b.owner
-            sq = reduce(vcat, (sqrt.(SCSSD._spectrum(spec, b.lam, P[k, :])[1])' for k in row))
+            sq = reduce(
+                vcat, (sqrt.(SCSSD._spectrum(spec, b.lam, P[k, :])[1])' for k in row)
+            )
             t = [SCSSD._spectrum_tail(spec, b.lam[end], P[k, :])[1] for k in row]
             V = b.U .* sq
             K = V * V' + Diagonal(t)
@@ -891,8 +910,11 @@ end
 end
 
 @testset "scale-correlation: spectral tails in closed form" begin
-    for (kind, p) in ((:matern, [log(0.016)]), (:field, [log(0.02), log(80.0)]),
-                      (:field_matern, [log(0.02), log(80.0)]))
+    for (kind, p) in (
+        (:matern, [log(0.016)]),
+        (:field, [log(0.02), log(80.0)]),
+        (:field_matern, [log(0.02), log(80.0)]),
+    )
         spec = SCSSD.SurfaceSpectrum(kind; omega=2π .* [3.0, 30.0], weight=[1.0, 1.0])
         lam_n = 2.0e5
         t, dt = SCSSD._spectrum_tail(spec, lam_n, p)
@@ -903,8 +925,11 @@ end
         @test t ≈ numeric rtol = 1e-4
         for j in eachindex(p)
             h = 1e-6 .* (eachindex(p) .== j)
-            fd = (SCSSD._spectrum_tail(spec, lam_n, p .+ h)[1] -
-                  SCSSD._spectrum_tail(spec, lam_n, p .- h)[1]) / 2e-6
+            fd =
+                (
+                    SCSSD._spectrum_tail(spec, lam_n, p .+ h)[1] -
+                    SCSSD._spectrum_tail(spec, lam_n, p .- h)[1]
+                ) / 2e-6
             @test dt[j] ≈ fd rtol = 1e-6
         end
     end
@@ -920,17 +945,25 @@ end
     block = repeat(1:7; inner=2)
     (U, lam) = sc_modes(rng, n)
     fam = SCSSD.SpectralCorrelationFamily(
-        [(collect(1:n), repeat(1:7; inner=2), U, lam)], SCSSD.SurfaceSpectrum(:matern);
-        type=:surf, names=["u$i" for i in 1:7], groups=["a", "a", "a", "b", "b", "b", "b"],
-        start=[log(0.016)], per_unit=:log_range,
+        [(collect(1:n), repeat(1:7; inner=2), U, lam)],
+        SCSSD.SurfaceSpectrum(:matern);
+        type=:surf,
+        names=["u$i" for i in 1:7],
+        groups=["a", "a", "a", "b", "b", "b", "b"],
+        start=[log(0.016)],
+        per_unit=:log_range,
     )
     sc = ScaleCorrelation(G, v, block; names=["b$i" for i in 1:7], families=[fam])
     X = randn(rng, r, 50)
     S = X * X' ./ 50
-    prior = KernelPrior(Kernel[]; structure=sc, levels=Dict(:surf_log_range => :nested),
-                        prior_mean=Dict(:surf_log_range => log(0.016)),
-                        type_root_sd=Dict(:surf_log_range => 0.5),
-                        type_sd_prior=Dict(:surf_log_range => (0.3, 10.0)))
+    prior = KernelPrior(
+        Kernel[];
+        structure=sc,
+        levels=Dict(:surf_log_range => :nested),
+        prior_mean=Dict(:surf_log_range => log(0.016)),
+        type_root_sd=Dict(:surf_log_range => 0.5),
+        type_sd_prior=Dict(:surf_log_range => (0.3, 10.0)),
+    )
     found = fit_kernel_weights!(prior, S, 50; rounds=3)
     @test all(isfinite, prior.weights)
     tree = only(t for t in prior.trees if t.types == [:surf_log_range])
@@ -946,8 +979,11 @@ end
     p = [log(0.016), log(0.01)]
     t, dt = SCSSD._spectrum_tail(spec, 2.3e5, p)
     r2 = 0.016^2 / 8
-    expect = sum(0.5 * atan(2om / 0.01, 1 - om^2 / 0.01^2 + r2 * 2.3e5) / (2om / 0.01)
-                 for om in 2π .* [10.0, 30.0]) / r2 / (4π)
+    expect =
+        sum(
+            0.5 * atan(2om / 0.01, 1 - om^2 / 0.01^2 + r2 * 2.3e5) / (2om / 0.01) for
+            om in 2π .* [10.0, 30.0]
+        ) / r2 / (4π)
     @test t > 0
     @test t ≈ expect rtol = 1e-10
 end

@@ -639,7 +639,9 @@ end
     suf.obs_xy .= XY
     KESSD._update_loading!(lds, suf)
     Ri = inv(lds.obs_model.R)
-    J = cat(kron(Matrix(1.0I, k, k), Φ)[:, findall(vec(mask))], Matrix(1.0I, p, p); dims=(1, 2))
+    J = cat(
+        kron(Matrix(1.0I, k, k), Φ)[:, findall(vec(mask))], Matrix(1.0I, p, p); dims=(1, 2)
+    )
     θ = (J' * kron(G, Ri) * J) \ (J' * vec(Ri * XY'))
     @test hcat(lds.obs_model.C, lds.obs_model.d) ≈ reshape(J * θ, p, width)
     @test KESSD._loading_coefficients(lds.obs_model)[.!mask] == zeros(count(.!mask))

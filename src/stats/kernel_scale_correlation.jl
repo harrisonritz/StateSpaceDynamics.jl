@@ -368,7 +368,9 @@ function SpectralCorrelationFamily(
     T = typeof(spectrum.alpha)
     params = _spectrum_params(spectrum)
     length(start) == length(params) || throw(
-        DimensionMismatch("start needs $(length(params)) values ($params); got $(length(start))"),
+        DimensionMismatch(
+            "start needs $(length(params)) values ($params); got $(length(start))"
+        ),
     )
     free = Symbol[Symbol(q) for q in free]
     per_unit = per_unit === nothing ? nothing : Symbol(per_unit)
@@ -382,7 +384,7 @@ function SpectralCorrelationFamily(
     seen = Set{Int}()
     for (h, block) in enumerate(blocks)
         length(block) == 4 || throw(
-            ArgumentError("a block is a (cols, owner, U, lam) tuple; got $(length(block))")
+            ArgumentError("a block is a (cols, owner, U, lam) tuple; got $(length(block))"),
         )
         cols, owner = Vector{Int}(block[1]), Vector{Int}(block[2])
         U, lam = Matrix{T}(block[3]), Vector{T}(block[4])
@@ -394,7 +396,7 @@ function SpectralCorrelationFamily(
         all(isfinite, U) && all(>=(0), lam) ||
             throw(ArgumentError("$tag: U must be finite and lam non-negative"))
         any(in(seen), cols) && throw(
-            ArgumentError("the blocks of the spectral correlation family :$type overlap")
+            ArgumentError("the blocks of the spectral correlation family :$type overlap"),
         )
         union!(seen, cols)
         push!(parts, _SpectralBlock{T}(cols, owner, U, lam))
@@ -405,8 +407,17 @@ function SpectralCorrelationFamily(
         ArgumentError("every unit needs a column; none for " * _first_few(labels[empty])),
     )
     return SpectralCorrelationFamily{T}(
-        type, labels, nodes, matched, parts, covered, string(label), spectrum,
-        Vector{T}(start), free, per_unit,
+        type,
+        labels,
+        nodes,
+        matched,
+        parts,
+        covered,
+        string(label),
+        spectrum,
+        Vector{T}(start),
+        free,
+        per_unit,
         lower === nothing ? fill(T(-Inf), length(params)) : Vector{T}(lower),
         upper === nothing ? fill(T(Inf), length(params)) : Vector{T}(upper),
     )
@@ -415,12 +426,24 @@ end
 function _family_as(::Type{T}, family::SpectralCorrelationFamily) where {T<:Real}
     sp = family.spectrum
     return SpectralCorrelationFamily{T}(
-        family.type, family.names, family.groups, family.units,
-        [_SpectralBlock{T}(b.cols, b.owner, Matrix{T}(b.U), Vector{T}(b.lam)) for b in family.blocks],
-        family.covered, family.label,
-        SurfaceSpectrum{T}(sp.kind, T(sp.alpha), Vector{T}(sp.omega), Vector{T}(sp.weight), T(sp.lam_max)),
-        Vector{T}(family.start), family.free, family.per_unit,
-        Vector{T}(family.lower), Vector{T}(family.upper),
+        family.type,
+        family.names,
+        family.groups,
+        family.units,
+        [
+            _SpectralBlock{T}(b.cols, b.owner, Matrix{T}(b.U), Vector{T}(b.lam)) for
+            b in family.blocks
+        ],
+        family.covered,
+        family.label,
+        SurfaceSpectrum{T}(
+            sp.kind, T(sp.alpha), Vector{T}(sp.omega), Vector{T}(sp.weight), T(sp.lam_max)
+        ),
+        Vector{T}(family.start),
+        family.free,
+        family.per_unit,
+        Vector{T}(family.lower),
+        Vector{T}(family.upper),
     )
 end
 
@@ -435,13 +458,29 @@ function _hyper_types(family::SpectralCorrelationFamily)
     params = _spectrum_params(family.spectrum)
     out = Tuple{Int,Symbol,Vector{String},Vector{Union{Nothing,String}},Vector{String}}[]
     for q in family.free
-        push!(out, (findfirst(==(q), params)::Int, Symbol(family.type, "_", q),
-                    [string(q)], Union{Nothing,String}[nothing], [string(q)]))
+        push!(
+            out,
+            (
+                findfirst(==(q), params)::Int,
+                Symbol(family.type, "_", q),
+                [string(q)],
+                Union{Nothing,String}[nothing],
+                [string(q)],
+            ),
+        )
     end
     if family.per_unit !== nothing
         q = family.per_unit
-        push!(out, (findfirst(==(q), params)::Int, Symbol(family.type, "_", q),
-                    family.names, family.groups, family.units))
+        push!(
+            out,
+            (
+                findfirst(==(q), params)::Int,
+                Symbol(family.type, "_", q),
+                family.names,
+                family.groups,
+                family.units,
+            ),
+        )
     end
     return out
 end
@@ -521,7 +560,12 @@ end
 
 function _SharedTerms{T}() where {T<:Real}
     return _SharedTerms{T}(
-        T[], Matrix{T}[], Matrix{T}[], Matrix{T}[], Matrix{T}[], _SpectralAux{T}[],
+        T[],
+        Matrix{T}[],
+        Matrix{T}[],
+        Matrix{T}[],
+        Matrix{T}[],
+        _SpectralAux{T}[],
         ReentrantLock(),
     )
 end
@@ -830,16 +874,34 @@ function _shared_part(
 end
 
 function _spectral_part(
-    part::_SpectralBlock{T}, family::SpectralCorrelationFamily{T}, before::Int,
-    Gw::Matrix{T}, block::Vector{Int}, free::Vector{Tuple{Int,Int}}, unit::Tuple{Int,Int},
+    part::_SpectralBlock{T},
+    family::SpectralCorrelationFamily{T},
+    before::Int,
+    Gw::Matrix{T},
+    block::Vector{Int},
+    free::Vector{Tuple{Int,Int}},
+    unit::Tuple{Int,Int},
 ) where {T<:Real}
     kernel = before .+ part.owner
     scale = block[part.cols]
     return _SpectralPart{T}(
-        family.spectrum, part.U, part.U .^ 2, part.lam,
-        Matrix{T}(transpose(Gw[:, part.cols])), kernel, scale, part.owner,
-        length(family.names), _group_rows(kernel), _group_rows(scale),
-        _group_rows(part.owner), family.start, free, unit, family.lower, family.upper,
+        family.spectrum,
+        part.U,
+        part.U .^ 2,
+        part.lam,
+        Matrix{T}(transpose(Gw[:, part.cols])),
+        kernel,
+        scale,
+        part.owner,
+        length(family.names),
+        _group_rows(kernel),
+        _group_rows(scale),
+        _group_rows(part.owner),
+        family.start,
+        free,
+        unit,
+        family.lower,
+        family.upper,
     )
 end
 
@@ -1060,10 +1122,14 @@ function _shared_terms(
             root = sqrt.(max.(ρ, zero(T)))
             E = [part.W .* (sqrt.(θ[part.scale]) .* root[part.kernel]) for part in s.shared]
             F = [_split_row_mul(part.M, e) for (part, e) in zip(s.shared, E)]
-            SE = [part.W .* (sqrt.(θ[part.scale]) .* root[part.kernel]) for part in s.spectral]
+            SE = [
+                part.W .* (sqrt.(θ[part.scale]) .* root[part.kernel]) for part in s.spectral
+            ]
             aux = [_spectral_aux(part, φ, e) for (part, e) in zip(s.spectral, SE)]
-            SF = [(_spectral_v(part, a, a.B) .+ a.t .* a.Et) .* a.rd
-                  for (part, a) in zip(s.spectral, aux)]
+            SF = [
+                (_spectral_v(part, a, a.B) .+ a.t .* a.Et) .* a.rd for
+                (part, a) in zip(s.spectral, aux)
+            ]
             cache.E, cache.F, cache.key = E, F, key
             cache.SE, cache.SF, cache.aux = SE, SF, aux
         end
@@ -1080,7 +1146,7 @@ function _part_params(part::_SpectralPart{T}, φ::AbstractVector) where {T<:Real
     end
     if !uniform
         j, first_slot = part.unit
-        for u in 1:part.n_units
+        for u in 1:(part.n_units)
             P[u, j] = clamp(φ[first_slot + u - 1], part.lower[j], part.upper[j])
         end
     end
@@ -1095,7 +1161,9 @@ _inside(part::_SpectralPart, j::Int, value::Real) = part.lower[j] <= value <= pa
 # (a block holds one hemisphere's units; the others' rows stay unused).
 _part_rows(part::_SpectralPart, uniform::Bool) = uniform ? (1:1) : first.(part.by_owner)
 
-function _spectral_aux(part::_SpectralPart{T}, φ::AbstractVector, E::Matrix{T}) where {T<:Real}
+function _spectral_aux(
+    part::_SpectralPart{T}, φ::AbstractVector, E::Matrix{T}
+) where {T<:Real}
     P, uniform = _part_params(part, φ)
     N = length(part.lam)
     sq = zeros(T, size(P, 1), N)
@@ -1112,7 +1180,9 @@ function _spectral_aux(part::_SpectralPart{T}, φ::AbstractVector, E::Matrix{T})
         d = part.U2 * (s0 .^ 2) .+ t
         rd = rd_of(d)
         Et = E .* rd
-        return _SpectralAux{T}(P, sq, zeros(T, 0, 0), t, d, rd, Et, s0 .* (part.U' * Et), true)
+        return _SpectralAux{T}(
+            P, sq, zeros(T, 0, 0), t, d, rd, Et, s0 .* (part.U' * Et), true
+        )
     end
     V = part.U .* view(sq, part.owner, :)
     t = t_u[part.owner]
@@ -1275,7 +1345,9 @@ function _add_gradient!(
             half, _, dt = _spectral_slopes(part, aux)
             if aux.uniform  # free parameters only: Σ_i gV_ik U_ik by BLAS
                 s0 = vec(aux.sq[1, :])
-                a = 2 .* vec(sum(aux.B .* (part.U' * EtG); dims=2)) .- 2 .* s0 .* (part.U2' * pd)
+                a =
+                    2 .* vec(sum(aux.B .* (part.U' * EtG); dims=2)) .-
+                    2 .* s0 .* (part.U2' * pd)
                 for (j, slot, _, _) in slots
                     _inside(part, j, φ[slot]) || continue
                     grad[offset + slot] += dot(a, view(half[1], :, j)) + sum(gt) * dt[1][j]
@@ -1290,13 +1362,14 @@ function _add_gradient!(
                 if u == 0 && !aux.uniform  # a free parameter, per-unit spectra
                     for (unit, urows) in part.by_owner
                         a = vec(sum(view(gVU, urows, :); dims=1))
-                        grad[offset + slot] += dot(a, view(half[unit], :, j)) +
-                                               sum(view(gt, urows)) * dt[unit][j]
+                        grad[offset + slot] +=
+                            dot(a, view(half[unit], :, j)) +
+                            sum(view(gt, urows)) * dt[unit][j]
                     end
                 else
                     a = vec(sum(view(gVU, rows, :); dims=1))
-                    grad[offset + slot] += dot(a, view(half[r], :, j)) +
-                                           sum(view(gt, rows)) * dt[r][j]
+                    grad[offset + slot] +=
+                        dot(a, view(half[r], :, j)) + sum(view(gt, rows)) * dt[r][j]
                 end
             end
         end
@@ -1312,8 +1385,7 @@ end
 # `∂Σ/∂φ`: with `Q = ∂V B` and `Δ = ∂d/d` on the rows that move,
 # `Q'Ẽ + Ẽ'Q + Ẽ' ∂T Ẽ − ½ (E'ΔF + F'ΔE)`.
 function _spectral_derivatives!(
-    D::AbstractArray{T,3}, s::ScaleCorrelation{T}, θ::Vector{T}, ρ::Vector{T},
-    φ::Vector{T},
+    D::AbstractArray{T,3}, s::ScaleCorrelation{T}, θ::Vector{T}, ρ::Vector{T}, φ::Vector{T}
 ) where {T<:Real}
     g = length(θ)
     offset = g + length(ρ)
@@ -1355,12 +1427,14 @@ function _spectral_derivatives!(
                 end
                 dti = T[dt[r][j] for r in row]
                 Q = (view(part.U, rows, :) .* H) * aux.B
-                delta = (vec(sum(view(part.U2, rows, :) .* dSj; dims=2)) .+ dti) ./ aux.d[rows]
+                delta =
+                    (vec(sum(view(part.U2, rows, :) .* dSj; dims=2)) .+ dti) ./ aux.d[rows]
             end
             Et = aux.Et[rows, :]
             XQ = Q' * Et
             Y = (e[rows, :] .* delta)' * f[rows, :]
-            view(D, :, :, offset + slot) .+= XQ .+ XQ' .+ (Et .* dti)' * Et .- (Y .+ Y') ./ 2
+            view(D, :, :, offset + slot) .+=
+                XQ .+ XQ' .+ (Et .* dti)' * Et .- (Y .+ Y') ./ 2
         end
     end
     return D

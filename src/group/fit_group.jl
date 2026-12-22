@@ -396,10 +396,9 @@ function _group_solve_once(
     G = length(tau2)
     pack(t2, lam) = vcat(log.(t2), log.(lam))
     unpack(v) = (exp.(v[1:G]), exp.(v[(G + 1):end]))
-    step(v) = begin
-        t2, lam = unpack(v)
-        nt2, nlam, value, _ = _group_step(prob, t2, lam, free, floor2)
-        (pack(nt2, nlam), value)
+    function step(v)
+        new_tau2, new_lambda, value, _ = _group_step(prob, unpack(v)..., free, floor2)
+        return (pack(new_tau2, new_lambda), value)
     end
     v0 = pack(tau2, lambda)
     trace = T[]

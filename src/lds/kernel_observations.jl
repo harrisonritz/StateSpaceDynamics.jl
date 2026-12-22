@@ -31,11 +31,13 @@ _loading_coefficients(::Nothing, C::AbstractMatrix) = Matrix(C)
 _loading_coefficients(Φ::AbstractMatrix, C::AbstractMatrix) = Φ \ C
 # With a mask, column by column over its free rows.
 function _loading_coefficients(om::StructuredGaussianObservationModel{T}) where {T<:Real}
-    om.H_mask === nothing && return _loading_coefficients(om.basis, om.C)
-    H = zeros(T, size(om.basis, 2), size(om.C, 2))
+    basis, mask = om.basis, om.H_mask
+    # a mask comes with a basis (the constructor checks it)
+    (basis === nothing || mask === nothing) && return _loading_coefficients(basis, om.C)
+    H = zeros(T, size(basis, 2), size(om.C, 2))
     for j in axes(H, 2)
-        rows = findall(view(om.H_mask, :, j))
-        isempty(rows) || (H[rows, j] = om.basis[:, rows] \ om.C[:, j])
+        rows = findall(view(mask, :, j))
+        isempty(rows) || (H[rows, j] = basis[:, rows] \ om.C[:, j])
     end
     return H
 end
@@ -133,13 +135,14 @@ function _validate_obs_model(
         size(basis, 1) == obs_dim ||
             throw(DimensionMismatchError("basis rows", obs_dim, size(basis, 1)))
         all(isfinite, basis) || throw(ArgumentError("the basis has non-finite entries"))
-        if om.H_mask === nothing
+        mask = om.H_mask
+        if mask === nothing
             rank(basis) == size(basis, 2) ||
                 throw(ArgumentError("the basis must have full column rank"))
         else
             # full column rank within each latent's free columns
-            for j in axes(om.H_mask, 2)
-                rows = findall(view(om.H_mask, :, j))
+            for j in axes(mask, 2)
+                rows = findall(view(mask, :, j))
                 rank(basis[:, rows]) == length(rows) || throw(
                     ArgumentError(
                         "the basis must have full column rank within latent $j's free columns",
@@ -151,7 +154,7 @@ function _validate_obs_model(
         norm(outside) <= sqrt(eps(T)) * max(norm(om.C), one(T)) || throw(
             ArgumentError(
                 "the starting C must lie in the span of the basis" *
-                (om.H_mask === nothing ? "" : " (within H_mask)"),
+                (mask === nothing ? "" : " (within H_mask)"),
             ),
         )
     end
@@ -382,12 +385,12 @@ function _update_loading!(
     Sxx, Sxx_c, Sxy_c = _loading_statistics(lds, suf)
     A1, weighted = _basis_precision(om)
     rhs = weighted * Sxy_c'                                       # Φ'R⁻¹Syx_c
-    prior = om.prior
+    prior, mask = om.prior, om.H_mask
     if prior === nothing
-        H = if om.H_mask === nothing
+        H = if mask === nothing
             (Symmetric(A1) \ rhs) / Symmetric(Sxx_c)
         else
-            _masked_loading(om.H_mask, A1, rhs, Sxx_c)
+            _masked_loading(mask, A1, rhs, Sxx_c)
         end
         if any(sm -> _has_projected_priors(sm), sms)
             H = _polish_loading(om, sms, H, A1, rhs, Sxx_c)

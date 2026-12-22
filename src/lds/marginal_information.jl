@@ -334,9 +334,10 @@ _sym_part(X::AbstractMatrix) = Matrix(Symmetric((X .+ X') ./ 2))
 function _noise_project(om::GaussianObservationModel, X::AbstractMatrix{T}) where {T<:Real}
     S = _sym_part(X)
     om.R_diagonal && return Matrix(Diagonal(diag(S)))
-    om.R_blocks === nothing && return S
+    blocks = om.R_blocks
+    blocks === nothing && return S
     out = zeros(T, size(S))
-    for block in om.R_blocks
+    for block in blocks
         out[block, block] .= view(S, block, block)
     end
     return out
@@ -345,8 +346,9 @@ end
 # Whether entry `(i, j)` of `R` is free.
 function _noise_free(om::GaussianObservationModel, i::Int, j::Int)
     om.R_diagonal && return i == j
-    om.R_blocks === nothing && return true
-    return any(block -> i in block && j in block, om.R_blocks)
+    blocks = om.R_blocks
+    blocks === nothing && return true
+    return any(block -> i in block && j in block, blocks)
 end
 
 # The score of the blocks asked for, from the sufficient sums.

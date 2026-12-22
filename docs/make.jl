@@ -41,9 +41,9 @@ makedocs(;
         prettyurls = get(ENV, "CI", "false") == "true",
         repolink = "https://github.com/depasquale-lab/StateSpaceDynamics.jl",
         assets = ["assets/custom.css"],
-        # The API page carries every exported docstring (`checkdocs = :exports`),
-        # which puts it near Documenter's default 200 KiB limit on one page.
-        size_threshold = 400 * 2^10,
+        # The API page carries every exported docstring (`checkdocs = :exports`):
+        # about 430 KiB, over Documenter's default limit of 200 KiB on one page.
+        size_threshold = 600 * 2^10,
     ),
     pages=[
         "Home" => "index.md",

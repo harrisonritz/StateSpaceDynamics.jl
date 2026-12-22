@@ -489,13 +489,21 @@ end
     # The prior is centred on a block with the wrong noise: twice the true
     # process noise and a shifted, inflated start.
     function wrong()
-        return NuisanceBlock(; C=copy(truth_block.C), A=copy(truth_block.A),
-            Q=2 .* truth_block.Q, x0=fill(0.5, m), P0=3 .* truth_block.P0)
+        return NuisanceBlock(;
+            C=copy(truth_block.C),
+            A=copy(truth_block.A),
+            Q=2 .* truth_block.Q,
+            x0=fill(0.5, m),
+            P0=3 .* truth_block.P0,
+        )
     end
     function fitted(count; iters=60)
         block = wrong()
-        model = NuisanceLDS(nb_signal(StableRNG(43), p, k), block;
-            noise_prior=NuisanceNoisePrior(block; count))
+        model = NuisanceLDS(
+            nb_signal(StableRNG(43), p, k),
+            block;
+            noise_prior=NuisanceNoisePrior(block; count),
+        )
         trace = fit!(model, y; max_iter=iters, tol=-Inf, progress=false)
         return model, trace
     end
@@ -523,14 +531,19 @@ end
     # Each update is the maximiser of the bound in its parameter: moving Q, x0
     # or P0 from the update lowers E log p(z) + the log prior at the same q(z).
     block = wrong()
-    model = NuisanceLDS(nb_signal(StableRNG(43), p, k), block;
-        noise_prior=NuisanceNoisePrior(block; count=20.0))
+    model = NuisanceLDS(
+        nb_signal(StableRNG(43), p, k),
+        block;
+        noise_prior=NuisanceNoisePrior(block; count=20.0),
+    )
     state = NBSSD._nuisance_fit_state(model, y)
     NBSSD._nuisance_estep!(state)
     NBSSD._update_nuisance_noise!(model, state.suf, state.mom)
-    objective() = NBSSD._nuisance_term(model, state.suf, NBSSD._nuisance_moments(model, state.suf))
+    objective() =
+        NBSSD._nuisance_term(model, state.suf, NBSSD._nuisance_moments(model, state.suf))
     best = objective()
-    for (field, step) in ((:Q, 0.02 .* [1.0 0.3; 0.3 -0.5]), (:P0, 0.05 .* [0.4 0.2; 0.2 1.0]))
+    for (field, step) in
+        ((:Q, 0.02 .* [1.0 0.3; 0.3 -0.5]), (:P0, 0.05 .* [0.4 0.2; 0.2 1.0]))
         for sign in (-1, 1)
             getfield(block, field) .+= sign .* step
             @test objective() < best
@@ -543,8 +556,12 @@ end
         block.x0 .-= sign .* [0.05, -0.02]
     end
 
-    @test_throws ArgumentError NuisanceLDS(nb_signal(StableRNG(43), p, k), wrong();
-        fit_scale=true, noise_prior=NuisanceNoisePrior(wrong(); count=1.0))
+    @test_throws ArgumentError NuisanceLDS(
+        nb_signal(StableRNG(43), p, k),
+        wrong();
+        fit_scale=true,
+        noise_prior=NuisanceNoisePrior(wrong(); count=1.0),
+    )
     @test_throws ArgumentError NuisanceNoisePrior(wrong(); count=0.0)
 end
 
@@ -559,14 +576,23 @@ end
 
     # The prior is centred on a block with the wrong dynamics and noise.
     function wrong()
-        return NuisanceBlock(; C=copy(truth_block.C), A=0.5 .* truth_block.A, b=fill(0.2, m),
-            Q=2 .* truth_block.Q, x0=fill(0.5, m), P0=3 .* truth_block.P0)
+        return NuisanceBlock(;
+            C=copy(truth_block.C),
+            A=0.5 .* truth_block.A,
+            b=fill(0.2, m),
+            Q=2 .* truth_block.Q,
+            x0=fill(0.5, m),
+            P0=3 .* truth_block.P0,
+        )
     end
     function fitted(count; iters=60)
         block = wrong()
-        model = NuisanceLDS(nb_signal(StableRNG(53), p, k), block;
+        model = NuisanceLDS(
+            nb_signal(StableRNG(53), p, k),
+            block;
             noise_prior=NuisanceNoisePrior(block; count),
-            dynamics_prior=NuisanceDynamicsPrior(block; moment, count))
+            dynamics_prior=NuisanceDynamicsPrior(block; moment, count),
+        )
         trace = fit!(model, y; max_iter=iters, tol=-Inf, progress=false)
         return model, trace
     end
@@ -589,15 +615,20 @@ end
     # The update is the joint maximiser: moving A, b or Q from it lowers
     # E log p(z) + the log prior at the same q(z).
     block = wrong()
-    model = NuisanceLDS(nb_signal(StableRNG(53), p, k), block;
+    model = NuisanceLDS(
+        nb_signal(StableRNG(53), p, k),
+        block;
         noise_prior=NuisanceNoisePrior(block; count=20.0),
-        dynamics_prior=NuisanceDynamicsPrior(block; moment, count=20.0))
+        dynamics_prior=NuisanceDynamicsPrior(block; moment, count=20.0),
+    )
     state = NBSSD._nuisance_fit_state(model, y)
     NBSSD._nuisance_estep!(state)
     NBSSD._update_nuisance_noise!(model, state.suf, state.mom)
-    objective() = NBSSD._nuisance_term(model, state.suf, NBSSD._nuisance_moments(model, state.suf))
+    objective() =
+        NBSSD._nuisance_term(model, state.suf, NBSSD._nuisance_moments(model, state.suf))
     best = objective()
-    for (field, step) in ((:A, 0.02 .* [1.0 0.3; -0.4 0.5]), (:Q, 0.02 .* [1.0 0.3; 0.3 -0.5]))
+    for (field, step) in
+        ((:A, 0.02 .* [1.0 0.3; -0.4 0.5]), (:Q, 0.02 .* [1.0 0.3; 0.3 -0.5]))
         for sign in (-1, 1)
             getfield(block, field) .+= sign .* step
             @test objective() < best
@@ -610,8 +641,15 @@ end
         block.b .-= sign .* [0.05, -0.02]
     end
 
-    @test_throws ArgumentError NuisanceLDS(nb_signal(StableRNG(53), p, k), wrong();
-        dynamics_prior=NuisanceDynamicsPrior(wrong(); moment, count=1.0))
-    @test_throws ArgumentError NuisanceDynamicsPrior(wrong(); moment=zeros(m + 1, m + 1), count=1.0)
-    @test_throws DimensionMismatch NuisanceDynamicsPrior(wrong(); moment=Matrix(1.0I, m, m), count=1.0)
+    @test_throws ArgumentError NuisanceLDS(
+        nb_signal(StableRNG(53), p, k),
+        wrong();
+        dynamics_prior=NuisanceDynamicsPrior(wrong(); moment, count=1.0),
+    )
+    @test_throws ArgumentError NuisanceDynamicsPrior(
+        wrong(); moment=zeros(m + 1, m + 1), count=1.0
+    )
+    @test_throws DimensionMismatch NuisanceDynamicsPrior(
+        wrong(); moment=Matrix(1.0I, m, m), count=1.0
+    )
 end
