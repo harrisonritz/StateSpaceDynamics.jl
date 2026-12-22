@@ -664,6 +664,15 @@ using SSDTest
             test_changepoint_does_not_depend_on_the_chunks()
         end
         include("LinearDynamicalSystems/KernelSLDS.jl")
+        include("LinearDynamicalSystems/KernelChangepointLDS.jl")
+        @testset "Changepoint LDS with a kernel-prior emission" begin
+            test_kernel_changepoint_without_a_change_is_the_kernel_lds()
+            test_kernel_changepoint_bound_is_the_integral()
+            test_kernel_changepoint_em_never_falls()
+            test_kernel_changepoint_gauge()
+            test_kernel_changepoint_recovers_the_change()
+            test_kernel_changepoint_options()
+        end
         @testset "Held-out ELBO and early stopping" begin
             test_holdout_non_breaking()
             test_holdout_matches_standalone_elbo()

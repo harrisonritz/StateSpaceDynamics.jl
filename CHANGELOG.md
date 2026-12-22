@@ -9,18 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **A changepoint LDS**: `changepoint_lds(emission, state_models; hazard, jump)`
-  builds a `ChangepointLDS`, whose trials start in regime 1 and change at most
-  once, to one of the others, where they stay. The emission and the initial state
-  are shared. Its likelihood is exact, at the cost of about `K` Kalman smoothers:
-  `fit!` is EM without draws or a variational bound (its objective never falls and
-  does not depend on the number of threads), and `smooth` returns the posterior of
-  each trial's change. The prior over the change takes inputs `uz` that differ from
-  trial to trial: a logistic hazard per bin (`ChangepointHazard`), or the first
-  passage of a diffusion to a bound, with the inputs setting its drift
-  (`ChangepointDiffusion`: an inverse Gaussian time; with several regimes the
-  diffusions race). `branch` gives the regime that a trial changes to when it is
-  known, and `onset` the bin from which it can change. The state is continuous at
-  the change, or jumps (`ChangepointJump`: `:kick` or `:reset`).
+  builds a `ChangepointLDS`. Every trial starts in regime 1 and changes at most
+  once, to one of the other regimes, where it stays. The regimes share the emission
+  and the initial state.
+  - The likelihood is exact, at the cost of about `K` Kalman smoothers. `fit!` is
+    EM without random draws or a variational bound: its objective never falls, and
+    its result does not depend on the number of threads. `smooth` returns the
+    posterior of each trial's change.
+  - The prior over the change is a logistic hazard per bin (`ChangepointHazard`), or
+    the first passage of a diffusion to a bound (`ChangepointDiffusion`), whose time
+    is inverse Gaussian. With several regimes the diffusions race. Either prior takes
+    inputs `uz` that differ from trial to trial; a diffusion's inputs set its drift.
+  - `branch` names the regime to which a trial can change, when it is known. `onset`
+    is the first bin from which a trial can change.
+  - The state is continuous at the change by default. With a `ChangepointJump` it is
+    displaced (`:kick`) or drawn anew (`:reset`).
+  - The shared emission may be a constrained or kernel-prior one, and the regimes'
+    dynamics may then have the kernel priors of `shared_emission_slds`. That fit is
+    variational EM with that model's M-step. The sum over the changes is still exact,
+    `loglikelihood` is the exact likelihood at the posterior means, and
+    `callback(model, iter)` runs at every scored iterate.
 
 - **A switching LDS with a shared constrained or kernel-prior emission, and
   kernel priors on each regime's dynamics**: `shared_emission_slds(emission,

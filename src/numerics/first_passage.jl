@@ -14,10 +14,11 @@ With `v ≤ 0` the bound may never be reached: `S` tends to `1 − exp(2av)`.
 
 Several diffusions race, each to its own bound, and the first to arrive wins: the
 probability that branch `j` arrives in step `s` is `∫ fⱼ(t) Π_{l≠j} S_l(t) dt` over
-`(s − 1, s]`. It is computed by Gauss–Legendre quadrature on the log-densities, so
-that it keeps its relative accuracy, and its derivatives in `a` and `v` theirs,
-where a difference of two distribution functions would lose them. The steps are
-unit length: the caller scales `a` and `v` to them.
+`(s − 1, s]`. We compute it by Gauss–Legendre quadrature of the log-densities. The
+difference of two distribution functions would be simpler, but it loses its relative
+accuracy where the probability is small, and so do its derivatives in `a` and `v`.
+
+Every step has unit length: the caller scales `a` and `v` to match.
 =============================================================================#
 
 const _GAUSS_LEGENDRE_5 = (
@@ -28,8 +29,9 @@ const _GAUSS_LEGENDRE_5 = (
     (0.5 + 0.4530899229693320, 0.11846344252809454),
 )
 
-#= `(time in the step, log weight)`. The density is far from a polynomial just after
-zero, so the first step is split at 2⁻⁸, 2⁻⁷, …, 1/2. =#
+#= A quadrature rule over one step, as pairs `(time within the step, log weight)`. Just
+after time zero the density is far from a polynomial, so the first step is split at
+2⁻⁸, 2⁻⁷, …, 1/2 and the rule is applied to each piece. =#
 function _step_rule(edges)
     return [
         (lo + (hi - lo) * x, log((hi - lo) * w)) for
@@ -47,8 +49,8 @@ end
 
 #= `log S(t)` and its derivatives in `a` and `v`. With `α = (a − vt)/√t`,
 `β = −(a + vt)/√t` and `E = exp(2av) Φ(β) = φ(α) mills(−β)`, `∂S/∂a = 2φ(α)/√t − 2vE`
-and `∂S/∂v = −2aE`. Past the mean, `φ(α)` is taken out of every term, since `S`
-itself may underflow. =#
+and `∂S/∂v = −2aE`. For times past the mean (`α ≤ 0`) `S` itself may underflow, so
+its factor `φ(α)` is kept in logarithms and cancelled from the derivatives. =#
 function _log_survival(a::T, v::T, t::T) where {T<:Real}
     r = sqrt(t)
     α, β = (a - v * t) / r, -(a + v * t) / r
@@ -67,7 +69,8 @@ function _log_survival(a::T, v::T, t::T) where {T<:Real}
     return log(S), 2 * (φ / r - v * E) / S, -2 * a * E / S
 end
 
-# The derivatives in every branch's `a` and `v`, and scratch.
+# `da`, `dv`: the derivatives of a log probability in every branch's `a` and `v`.
+# `sa`, `sv`: scratch, the same derivatives of each branch's log survival.
 struct _FirstPassageWorkspace{T<:Real}
     da::Vector{T}
     dv::Vector{T}

@@ -115,8 +115,8 @@ end
 
 #= Fisher's identity: at any parameters the gradient of the exact log-likelihood is
 the expected complete-data gradient, which the E-step's statistics give in closed
-form. It checks the statistics against the likelihood itself, which a trace that
-only rises would not. =#
+form. This compares the statistics with the likelihood itself. A trace that never falls
+would not reveal every error in them. =#
 function test_changepoint_statistics_give_the_likelihoods_gradient()
     for (jump, diffusion) in ((:none, false), (:kick, true), (:reset, false))
         rng = StableRNG(5)
@@ -324,8 +324,8 @@ function test_changepoint_options()
     @test_throws ArgumentError fit!(other, y; inp..., progress=false)
 end
 
-#= Regrouping the trials changes only rounding, and the number of threads nothing:
-the chunks are a function of the trials alone. =#
+#= The chunks depend on the trials alone, so the number of threads changes nothing, and
+another grouping of the trials changes only the rounding. =#
 function test_changepoint_does_not_depend_on_the_chunks()
     rng = StableRNG(21)
     cp = _cplds(rng, 3; ux=1, jump=:kick)
@@ -333,9 +333,9 @@ function test_changepoint_does_not_depend_on_the_chunks()
     inp = _cplds_inputs(rng, lens; ux=1)
     _, _, y = rand(rng, cp, lens; inp...)
     d = SSD._ChangepointData(cp, y; inp...)
-    nothing_(args...) = nothing
-    a = SSD._changepoint_estep(cp, d, nothing_)
-    b = SSD._changepoint_estep(cp, d, nothing_; chunk=1)
+    keep = Returns(nothing)
+    a = SSD._changepoint_estep(cp, d, keep)
+    b = SSD._changepoint_estep(cp, d, keep; chunk=1)
     for name in (:dyn_xx, :dyn_xy, :dyn_yy, :jump_cc, :jump_cp)
         @test all(isapprox.(getfield(a, name), getfield(b, name); rtol=1e-9, atol=1e-9))
     end

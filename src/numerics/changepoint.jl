@@ -34,7 +34,8 @@ so one pass at the longest trial serves every trial of any length
 (`ChangepointCovariances`). What is left per trial is means, handled for a chunk
 of equal-length trials at a time as matrix products (`changepoint_chunk`).
 
-Plain arrays in, plain arrays out: nothing here knows the package's types.
+These functions take and return plain arrays. They do not use the package's model
+types, which `lds/changepoint_lds.jl` converts.
 =============================================================================#
 
 """
@@ -73,11 +74,13 @@ function _log1p_sum_exp(v::AbstractVector{T}) where {T<:Real}
     return m + log(s)
 end
 
-#= One Gaussian factor `N(x; A x' + o, Q)` met by the message
-`exp(c − x'J̃x/2 + h̃'x)`: the parts that do not depend on the data.
-`Λ = (Q⁻¹ + J̃)⁻¹`, `E = I − Λ J̃`, `F = E A` (so `x | x' ~ N(F x' + E o + Λ h̃, Λ)`),
-`Ψ = J̃ − J̃ Λ J̃`, `ΨA`, and `logdet = log|I + Q J̃|`. Written without `Q⁻¹`, so a
-nearly singular `Q` is no harder than any other. =#
+#= The product of one transition `N(x; A x' + o, Q)` and the message about its end
+point, `exp(c − x'J̃x/2 + h̃'x)`. This holds the parts that do not depend on the data:
+
+    Λ = (Q⁻¹ + J̃)⁻¹,  E = I − Λ J̃,  F = E A    so that x | x' ~ N(F x' + E o + Λ h̃, Λ)
+    Ψ = J̃ − J̃ Λ J̃,    logdet = log|I + Q J̃|    for the message about x'
+
+They are computed without `Q⁻¹`, so a nearly singular `Q` causes no difficulty. =#
 struct _ChangepointStep{T<:Real}
     Λ::Matrix{T}
     E::Matrix{T}
@@ -122,7 +125,7 @@ end
 The part of a changepoint system's E-step that does not depend on the data
 ([`changepoint_covariances`](@ref)), for trials of up to `length(P_filt)` bins.
 Forward quantities are indexed by the bin `t`; the branches' steps by the bins
-that follow it, `s = T − t`, plus one.
+that follow it, `s = T − t`, plus one, so that they serve trials of any length.
 """
 struct ChangepointCovariances{T<:Real}
     Jo::Matrix{T}
@@ -291,9 +294,9 @@ function _column_dots(x::AbstractMatrix{T}, y::AbstractMatrix{T}) where {T<:Real
     return [dot(view(x, :, n), view(y, :, n)) for n in axes(x, 2)]
 end
 
-#= The message through one factor `N(x; A x' + o, Q)`, for every trial at once:
-`h̃`, `c̃` the message about `x`; returns the message about `x'` and the offset `f`
-of `x | x' ~ N(F x' + f, Λ)`. =#
+#= Pass the message about `x` (`h̃`, `c̃`) back through one transition
+`N(x; A x' + o, Q)`, for every trial at once. Returns the message about `x'` (`h`, `c`)
+and the offset `f` of `x | x' ~ N(F x' + f, Λ)`. =#
 function _changepoint_message(step::_ChangepointStep{T}, A, o, h̃, c̃) where {T<:Real}
     Λh = step.Λ * h̃
     φ = step.E' * h̃
@@ -343,9 +346,24 @@ function changepoint_chunk(
     jump == (entry_g !== nothing) ||
         throw(ArgumentError("entry offsets go with an entry transition, and only with one"))
 
-    # --- Regime 1, forward: means and the running log-likelihood --------------
+    filtered = _filter_first_regime(cov, offsets[1], hobs, cobs, x1)
+    branches = _filter_branches(cov, offsets, hobs, cobs, filtered, entry_g)
+    loglik, w, w0 = _change_posterior(
+        logp, logp0, branches.evidence, view(filtered.ll, :, Tn)
+    )
+    moments || return loglik
+    return _changepoint_moments(cov, filtered, branches, loglik, w, w0)
+end
+
+#= Regime 1, forward: the Kalman filter that every change shares. `m_filt[:, :, t]` is
+the mean of `x_t` given the bins up to `t`, `ll[:, t]` the log-likelihood of those bins,
+and `back[:, :, t]` the offset of `E[x_{t-1} | x_t] = gain x_t + back`. =#
+function _filter_first_regime(
+    cov::ChangepointCovariances{T}, offset::AbstractArray{T,3}, hobs, cobs, x1
+) where {T<:Real}
+    D, N, Tn = size(hobs)
     m_filt = Array{T}(undef, D, N, Tn)
-    back = Array{T}(undef, D, N, Tn)     # E[x_{t-1} | x_t] = gain x_t + back[:, :, t]
+    back = Array{T}(undef, D, N, Tn)
     ll = Matrix{T}(undef, N, Tn)
     acc = zeros(T, N)
     m = Matrix{T}(x1)
@@ -361,7 +379,7 @@ function changepoint_chunk(
                     cov.logdet_tilt[t - 1] / 2
                 mt = mt .- step
             end
-            m = cov.A[1] * mt .+ view(offsets[1], :, :, t)
+            m = cov.A[1] * mt .+ view(offset, :, :, t)
             back[:, :, t] .= mt .- cov.gain[t] * m
         end
         # the emission, expanded about the predicted mean
@@ -375,12 +393,28 @@ function changepoint_chunk(
         ll[:, t] .= acc
         m_filt[:, :, t] .= m .+ Pr
     end
+    return (; m_filt, back, ll)
+end
 
-    # --- Branches, backward: messages; and where they meet regime 1 ------------
+#= Each branch, backward: the message about `x_{t-1}` from the bins that follow, which
+every change to that branch shares, and the Gaussian integral where it meets regime 1.
+
+  - `evidence[t - 1, j, n]`: trial `n`'s log-likelihood given a change to branch `j` at the
+    transition into bin `t`.
+  - `μ[j][:, :, t]`, `Σ[j][t]`: the posterior of `x_t` given a change to `j` just after it.
+  - `f[j]`: the offsets of `x_t | x_{t-1}` in branch `j`; `fe[j]`: those of the entry
+    transition (`f` itself without one). =#
+function _filter_branches(
+    cov::ChangepointCovariances{T}, offsets, hobs, cobs, filtered, entry_g
+) where {T<:Real}
+    D, N, Tn = size(hobs)
+    B = length(cov.steps)
+    (; m_filt, ll) = filtered
+    jump = entry_g !== nothing
     f = [Array{T}(undef, D, N, Tn) for _ in 1:B]
     fe = jump ? [Array{T}(undef, D, N, Tn) for _ in 1:B] : f
-    logjoint = Array{T}(undef, Tn - 1, B, N)
-    μ = [Array{T}(undef, D, N, Tn) for _ in 1:B]      # μ[j][:, :, t]: E[x_t | change after t]
+    evidence = Array{T}(undef, Tn - 1, B, N)
+    μ = [Array{T}(undef, D, N, Tn) for _ in 1:B]
     Σ = [Vector{Matrix{T}}(undef, Tn - 1) for _ in 1:B]
     for j in 1:B
         h = zeros(T, D, N)
@@ -402,38 +436,55 @@ function changepoint_chunk(
                 fe[j][:, :, t] .= fj
                 J = estep.J
             end
-            # the junction, a Gaussian integral over x_{t-1}
+            # where the two filters meet: a Gaussian integral over x_{t-1}
             Σj, ld = _posterior_covariance(cov.L_filt[t - 1], J)
             mf = view(m_filt, :, :, t - 1)
             Jm = J * mf
             r = hx .- Jm
             Σr = Σj * r
-            value =
+            evidence[t - 1, j, :] .=
                 view(ll, :, t - 1) .+ cx .+ _column_dots(mf, hx .- Jm ./ 2) .+
                 _column_dots(r, Σr) ./ 2 .- ld / 2
-            for n in 1:N
-                logjoint[t - 1, j, n] = logp[t - 1, j, n] + value[n]
-            end
             μ[j][:, :, t - 1] .= mf .+ Σr
             Σ[j][t - 1] = Σj
         end
     end
+    return (; f, fe, evidence, μ, Σ)
+end
 
+#= Each trial's log-likelihood, summed over its changes, and the posterior of the change:
+`w` of each change and `w0` of none. `never` is the trials' log-likelihood under regime 1
+alone. =#
+function _change_posterior(
+    logp::AbstractArray{T,3}, logp0::AbstractVector{T}, evidence::AbstractArray{T,3}, never
+) where {T<:Real}
+    N = length(logp0)
     loglik = Vector{T}(undef, N)
-    w = Array{T}(undef, Tn - 1, B, N)
+    w = similar(evidence)
     w0 = Vector{T}(undef, N)
     for n in 1:N
-        none = logp0[n] + ll[n, Tn]
-        joint = view(logjoint, :, :, n)
+        none = logp0[n] + never[n]
+        joint = view(logp, :, :, n) .+ view(evidence, :, :, n)
         top = maximum(joint; init=none)      # a trial of one bin has no transition
         total = exp(none - top) + sum(v -> exp(v - top), joint)
         loglik[n] = top + log(total)
         w[:, :, n] .= exp.(joint .- loglik[n])
         w0[n] = exp(none - loglik[n])
     end
-    moments || return loglik
+    return loglik, w, w0
+end
 
-    # --- Moments --------------------------------------------------------------
+#= The moments of the latents, averaged over the posterior of the change: one backward
+sweep for regime 1 and one forward sweep for each branch. =#
+function _changepoint_moments(
+    cov::ChangepointCovariances{T}, filtered, branches, loglik, w, w0
+) where {T<:Real}
+    (; m_filt, back) = filtered
+    (; f, fe, μ, Σ) = branches
+    D, N, Tn = size(m_filt)
+    K = length(cov.A)
+    B = K - 1
+    jump = cov.entries !== nothing
     zero_matrices(n) = [zeros(T, D, D) for _ in 1:n]
     γ = zeros(T, K, Tn, N)
     trans = zeros(T, K, Tn, N)
@@ -453,8 +504,9 @@ function changepoint_chunk(
         return wt, Mw, sum(wt) .* Σ[j][t] .+ Mw * μt'
     end
 
-    #= Regime 1, backward over the changes later than t. `W`, `M` per trial and `V`
-    summed over them: the weight, first and second moment of `x_t`. =#
+    #= Regime 1, backward, accumulating the changes later than `t` (and no change).
+    `W` and `M` are each trial's weight and first moment of `x_t`, and `V` is the second
+    moment summed over trials. =#
     W = copy(w0)
     M = view(m_filt, :, :, Tn) .* W'
     V = sum(W) .* cov.P_filt[Tn] .+ M * view(m_filt, :, :, Tn)'
@@ -486,7 +538,8 @@ function changepoint_chunk(
     end
     S_11 = _symmetrized(xx[:, :, 1])
 
-    # `x_t` and its cross-moments with `x_{t-1}` through `N(F x_{t-1} + f, Λ)`.
+    # The moments of `x_t`, and its cross-moment with `x_{t-1}`, from the weight `U`
+    # and the moments `M`, `V` of `x_{t-1}`, given `x_t | x_{t-1} ~ N(F x_{t-1} + f, Λ)`.
     function propagate(step, ft, U, M, V)
         F = step.F
         FM = F * M

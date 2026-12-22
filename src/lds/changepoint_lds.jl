@@ -7,8 +7,9 @@ Changepoint LDS
     y_t = C x_t + d + D v_t + N(0, R)
 
 A trial starts in regime 1 and changes at most once, to one of the regimes
-`2, …, K`, where it stays. The prior over the change may depend on trial-varying
-inputs `uz` (`changepoint_timing.jl`). It is a discrete-time competing-risks hazard,
+`2, …, K` (the branches), where it stays. The prior over the change may depend on
+inputs `uz` that differ from trial to trial (`changepoint_timing.jl`). It is a
+discrete-time competing-risks hazard,
 
     P(change to j at the transition into t | none before)
         = exp(ηⱼ) / (1 + Σᵢ exp(ηᵢ)),   ηⱼ = h0ⱼ + Wⱼ uz_{t-1},
@@ -18,6 +19,14 @@ time is inverse Gaussian.
 
 The likelihood is exact (`numerics/changepoint.jl`), so `fit!` is EM without
 sampling or a variational bound.
+
+The emission may instead be a constrained or kernel-prior one (`C = Φ H`,
+`vec H ~ N(0, I ⊗ Σ(w))`, `kernel_types.jl`). The regimes' dynamics may then have the
+kernel priors of a shared-emission SLDS, and the M-step is that model's
+(`fit_kernel_SLDS.jl`). A parameter with a kernel prior has a posterior rather than a
+point estimate, so this fit is variational. The approximation is only that the
+parameters are independent of the latents: given the parameters' posteriors, the
+E-step is still exact.
 
     Model:           ChangepointLDS, changepoint_lds, ChangepointHazard,
                      ChangepointDiffusion, ChangepointJump
@@ -37,13 +46,15 @@ of the change itself is then
     x_τ ~ N(x_{τ-1} + gⱼ, Vⱼ)      kind = :kick   (a displacement)
     x_τ ~ N(gⱼ, Vⱼ)                kind = :reset  (a new state, whatever the old)
 
-in place of branch `j`'s own dynamics, which take over from the next bin. Without
-a jump the state is continuous: the change's transition is the branch's.
+in place of branch `j`'s own dynamics, which apply from the next bin on. Without a
+jump the state is continuous, and the transition of the change follows the branch's
+dynamics.
 
-`state_models` are the model's regimes, `1` first. `g` starts at zero and `V` at
-the branches' `Q` (or `V`, one matrix for every branch). Each trial has at most
-one such transition, so `V` has an inverse-Wishart prior with its mode at its
-start and `dof` degrees of freedom (`D + 2` by default).
+`state_models` are the model's regimes, in order. The fit starts from `g = 0` and from
+each branch's own `Q` as its `V`, or from the keyword `V` for every branch. Each trial
+has at most one such transition, so the data say little about `V`: it has an
+inverse-Wishart prior whose mode is the starting value, with `dof` degrees of freedom
+(`D + 2` by default).
 
 # Fields
 - `kind`, `g` (`D × branches`), `V` (one matrix per branch), `V_prior` (one
@@ -84,8 +95,8 @@ end
 
 An LDS whose dynamics change at most once in each trial. A trial starts in regime
 1 and may change to one of the regimes `2, …, K`, where it stays; the regimes
-`2, …, K` never exchange. Every regime has its own `A`, `b`, `B` and `Q`; the
-emission and the initial state are shared. Build one with
+`2, …, K` never change into one another. Every regime has its own `A`, `b`, `B` and
+`Q`; the emission and the initial state are shared. Build one with
 [`changepoint_lds`](@ref).
 
 Unlike an [`SLDS`](@ref)'s, its likelihood is exact, at the cost of about `K`
@@ -93,18 +104,24 @@ Kalman passes: see [`fit!`](@ref fit!(::ChangepointLDS, ::Any)).
 
 # Fields
 - `LDSs`: one `LinearDynamicalSystem` per regime, all holding the same emission
-  object.
+  object: a [`GaussianObservationModel`](@ref), or a constrained or kernel-prior one
+  ([`ConstrainedGaussianObservationModel`](@ref),
+  [`KernelGaussianObservationModel`](@ref),
+  [`ConstrainedKernelGaussianObservationModel`](@ref)).
 - `hazard`: when the change happens, and to which regime: a
   [`ChangepointHazard`](@ref) or a [`ChangepointDiffusion`](@ref).
 - `jump`: `nothing` for a continuous state, or a [`ChangepointJump`](@ref).
 """
-mutable struct ChangepointLDS{
-    T<:Real,S<:GaussianStateModel{T},O<:GaussianObservationModel{T}
-}
+mutable struct ChangepointLDS{T<:Real,S<:GaussianStateModel{T},O<:_GaussianNoiseEmission{T}}
     LDSs::Vector{LinearDynamicalSystem{T,S,O}}
     hazard::AbstractChangepointHazard{T}
     jump::Union{Nothing,ChangepointJump{T}}
 end
+
+# A changepoint model with a constrained or kernel-prior emission.
+const _StructuredChangepointLDS{T<:Real,S<:GaussianStateModel{T},O<:StructuredGaussianObservationModel{T}} = ChangepointLDS{
+    T,S,O
+}
 
 """
     changepoint_lds(obs_model, state_models; hazard=nothing, jump=:none, fit_bool=nothing)
@@ -117,9 +134,15 @@ their priors) is the first regime's, copied to the others. `hazard` is a
 (the state is continuous across the change), `:kick`, `:reset`, or a
 [`ChangepointJump`](@ref). `fit_bool` is as for `LinearDynamicalSystem`, used for
 every regime.
+
+With a constrained or kernel-prior emission (`C = basis * H`, a
+[`KernelPrior`](@ref) on `H`) each regime's dynamics may have a
+[`KernelIWPrior`](@ref) on `Q`, a [`KernelMNPrior`](@ref) on `A` and a
+[`KernelInputPrior`](@ref) on `B`, with hyperparameters of their own or shared by
+the regimes ([`regime_priors`](@ref)), as in [`shared_emission_slds`](@ref).
 """
 function changepoint_lds(
-    obs_model::GaussianObservationModel{T},
+    obs_model::_GaussianNoiseEmission{T},
     state_models::AbstractVector{<:GaussianStateModel{T}};
     hazard::Union{Nothing,AbstractChangepointHazard{T}}=nothing,
     jump::Union{Symbol,ChangepointJump{T}}=:none,
@@ -127,11 +150,8 @@ function changepoint_lds(
 ) where {T<:Real}
     K = length(state_models)
     K >= 2 || throw(ArgumentError("a changepoint LDS needs at least two regimes, got $K"))
-    first_ = state_models[1]
-    for sm in state_models[2:end]
-        for field in (:x0, :P0, :B0, :x0_prior, :P0_prior)
-            setproperty!(sm, field, deepcopy(getproperty(first_, field)))
-        end
+    for sm in state_models[2:end], field in (:x0, :P0, :B0, :x0_prior, :P0_prior)
+        setproperty!(sm, field, deepcopy(getproperty(state_models[1], field)))
     end
     ldss = [
         LinearDynamicalSystem(
@@ -154,16 +174,19 @@ end
 """
     validate_changepoint_lds(cp)
 
-Check that a [`ChangepointLDS`](@ref) is one that can be fitted and scored: every
-regime valid and of the same size, one shared emission object and one initial
-state, a hazard and a jump of matching sizes, and none of the options that a
-changepoint model does not have (`depends_on`, a gauge, kernel priors).
+Check that a [`ChangepointLDS`](@ref) can be fitted and scored. Every regime must be
+valid and of the same size, the regimes must share one emission object and one initial
+state, and the sizes of the hazard and the jump must match the regimes. A changepoint
+model does not support `depends_on`. It supports a gauge, `C_fixed` and kernel priors
+only with a constrained or kernel-prior emission.
 """
 function validate_changepoint_lds(cp::ChangepointLDS{T}) where {T<:Real}
     K = length(cp.LDSs)
     K >= 2 || throw(ArgumentError("a changepoint LDS needs at least two regimes, got $K"))
     lds1 = cp.LDSs[1]
     D, B = lds1.latent_dim, K - 1
+    structured = lds1.obs_model isa StructuredGaussianObservationModel
+    structured && _validate_shared_emission_regimes(cp.LDSs)
     shared = (1, 2, 5, 6)                     # x0, P0, [C d D], R
     for (k, lds) in enumerate(cp.LDSs)
         validate_LDS(lds)
@@ -189,12 +212,17 @@ function validate_changepoint_lds(cp::ChangepointLDS{T}) where {T<:Real}
                 "reverse; they are shared, so their fit_bool entries must agree",
             ),
         )
-        _uses_kernel_noise_or_fixed_loading(lds) && throw(
-            ArgumentError(
-                "kernel priors and C_fixed are not available in a changepoint LDS"
-            ),
-        )
-        sm.gauge === nothing ||
+        structured ||
+            !_uses_kernel_noise_or_fixed_loading(lds) ||
+            throw(
+                ArgumentError(
+                    "kernel priors on Q, R, A or B are available in a changepoint LDS " *
+                    "only beside a constrained or kernel-prior emission; C_fixed is not " *
+                    "available in one",
+                ),
+            )
+        structured ||
+            sm.gauge === nothing ||
             throw(ArgumentError("an affine gauge is not available in a changepoint LDS"))
         for model in (sm, lds.obs_model)
             hasproperty(model, :depends_on) &&
@@ -237,6 +265,8 @@ end
 # Data
 # ----------------------------------------------------------------------------
 
+# The trials, with what only a changepoint model reads: the inputs `uz` to the change,
+# and each trial's known branch and onset (`nothing` when none is given).
 struct _ChangepointData{T<:Real}
     data::Data{T}
     uz::Vector{Matrix{T}}
@@ -247,6 +277,31 @@ end
 _changepoint_trials(x::AbstractArray{<:Real,3}) = [Matrix(s) for s in eachslice(x; dims=3)]
 _changepoint_trials(x::AbstractMatrix) = [x]
 _changepoint_trials(x) = x
+
+# The known branch of every trial, checked: a regime from 2 to `K`, or 0.
+_checked_branches(::Nothing, K::Int, ntrials::Int) = nothing
+function _checked_branches(branch, K::Int, ntrials::Int)
+    known = branch isa Integer ? [Int(branch)] : collect(Int, branch)
+    length(known) == ntrials ||
+        throw(DimensionMismatchError("branch (one per trial)", ntrials, length(known)))
+    all(k -> k == 0 || 2 <= k <= K, known) || throw(
+        ArgumentError(
+            "branch must be the regime a trial can change to (2 to $K), or 0 when it " *
+            "is not known",
+        ),
+    )
+    return known
+end
+
+# The onset of every trial, checked. One number is every trial's.
+_checked_onsets(::Nothing, ntrials::Int) = nothing
+function _checked_onsets(onset, ntrials::Int)
+    bins = onset isa Integer ? fill(Int(onset), ntrials) : collect(Int, onset)
+    length(bins) == ntrials ||
+        throw(DimensionMismatchError("onset (one per trial)", ntrials, length(bins)))
+    all(>=(1), bins) || throw(ArgumentError("onset must be a bin, 1 or later"))
+    return bins
+end
 
 function _ChangepointData(
     cp::ChangepointLDS{T},
@@ -262,37 +317,16 @@ function _ChangepointData(
     inputs = _normalize_multitrial_ux(
         _changepoint_trials(uz), size(cp.hazard.W, 2), data.tsteps, T, "uz"
     )
-    K, ntrials = length(cp.LDSs), length(data.tsteps)
-    br = if branch === nothing
-        nothing
-    else
-        b = branch isa Integer ? [Int(branch)] : collect(Int, branch)
-        length(b) == ntrials ||
-            throw(DimensionMismatchError("branch (one per trial)", ntrials, length(b)))
-        all(v -> v == 0 || 2 <= v <= K, b) || throw(
-            ArgumentError(
-                "branch must be the regime a trial can change to (2 to $K), or 0 when it " *
-                "is not known",
-            ),
-        )
-        b
-    end
-    from = if onset === nothing
-        nothing
-    else
-        o = onset isa Integer ? fill(Int(onset), ntrials) : collect(Int, onset)
-        length(o) == ntrials ||
-            throw(DimensionMismatchError("onset (one per trial)", ntrials, length(o)))
-        all(>=(1), o) || throw(ArgumentError("onset must be a bin, 1 or later"))
-        o
-    end
-    _validate_hazard_inputs(cp.hazard, inputs, data.tsteps, from)
-    return _ChangepointData{T}(data, inputs, br, from)
+    ntrials = length(data.tsteps)
+    branches = _checked_branches(branch, length(cp.LDSs), ntrials)
+    onsets = _checked_onsets(onset, ntrials)
+    _validate_hazard_inputs(cp.hazard, inputs, data.tsteps, onsets)
+    return _ChangepointData{T}(data, inputs, branches, onsets)
 end
 
-#= Trials in chunks of one length each. The chunks are a function of the trials'
-lengths alone, so a fit does not depend on the number of threads. Each chunk
-repeats some `O(D³)` work, so they are not made small. =#
+#= The trials in chunks, each of trials of one length. The chunks depend only on the
+trials' lengths, so a fit does not depend on the number of threads. Each chunk repeats
+some `O(D³)` work, so small chunks would be slower. =#
 const _CHANGEPOINT_CHUNK = 64
 
 function _changepoint_chunks(tsteps::AbstractVector{Int}; size::Int=_CHANGEPOINT_CHUNK)
@@ -310,6 +344,7 @@ end
 # E-step
 # ----------------------------------------------------------------------------
 
+# The matrix `G` of the change's own transition, `x_τ ~ N(G x_{τ-1} + g, V)`.
 function _entry_map(jp::ChangepointJump{T}) where {T}
     return jp.kind === :kick ? Matrix{T}(I, size(jp.V[1])) : zeros(T, size(jp.V[1]))
 end
@@ -327,13 +362,59 @@ function _changepoint_covariances(cp::ChangepointLDS{T}, tmax::Int) where {T<:Re
     return changepoint_covariances(
         [lds.state_model.A for lds in cp.LDSs],
         [lds.state_model.Q for lds in cp.LDSs],
-        om.C' * RiC,
+        _expected_precision(om, om.C' * RiC),
         lds1.state_model.P0,
         tmax;
         entry=entry,
+        tilt=_changepoint_tilt(cp),
     )
 end
 
+# The emission's information about the latents under `q(H)`: `E[C'R⁻¹C]`.
+_expected_precision(::GaussianObservationModel, J) = J
+_expected_precision(om::StructuredGaussianObservationModel, J) = J .+ om.excess
+
+#= The parameters' posteriors add two kinds of terms to a regime's expected log
+density, beyond its value at the posterior means:
+
+  - An uncertain `A_k` adds `−x_{t-1}'Δ_k x_{t-1} / 2` to each transition of regime `k`.
+    This is the `tilt` of `changepoint_covariances`.
+  - The other terms do not depend on the latents. They are the constants of
+    `_slds_parameter_offsets!`, one per transition of each regime and one per bin for
+    `R`. The change determines the regime of every bin, so these constants sum to one
+    number per change, which `_changepoint_offsets!` adds to the change's log prior. =#
+_changepoint_tilt(::ChangepointLDS) = nothing
+function _changepoint_tilt(cp::_StructuredChangepointLDS{T}) where {T<:Real}
+    D = cp.LDSs[1].latent_dim
+    excess = map(cp.LDSs) do lds
+        ka = _a_kernel(lds.state_model)
+        ka === nothing || isempty(ka.excess) ? zeros(T, D, D) : ka.excess
+    end
+    return all(iszero, excess) ? nothing : excess
+end
+
+_changepoint_offsets!(logp, logp0, ::ChangepointLDS, ux) = logp0
+function _changepoint_offsets!(
+    logp::AbstractMatrix{T}, logp0::T, cp::_StructuredChangepointLDS{T}, ux
+) where {T<:Real}
+    n, B = size(logp)
+    each = [_slds_parameter_offsets!(zeros(T, n + 1), lds, ux) for lds in cp.LDSs]
+    all(c -> all(iszero, c), each) && return logp0
+    before = cumsum(each[1])
+    for j in 1:B
+        after = zero(T)
+        for i in n:-1:1
+            own = each[j + 1][i + 1]
+            # the transition of a jump is not the branch's: only R's constant is left
+            change = cp.jump === nothing ? own : each[j + 1][1]
+            logp[i, j] += before[i] + change + after
+            after += own
+        end
+    end
+    return logp0 + before[end]
+end
+
+# The posterior of `trials`, which all have the same length.
 function _changepoint_posterior(
     cp::ChangepointLDS{T},
     d::_ChangepointData{T},
@@ -369,8 +450,11 @@ function _changepoint_posterior(
                 (offsets[k][:, i, 2:Tn] .+= sm.B * view(d.data.ux[n], :, 1:(Tn - 1)))
         end
         x1[:, i] .= isempty(sm1.B0) ? sm1.x0 : sm1.B0 * view(d.data.ux0, :, n)
-        logp[:, :, i], logp0[i] = _changepoint_logpriors(
+        logp[:, :, i], none = _changepoint_logpriors(
             cp.hazard, d.uz[n], Tn, _branch_of(d.branch, n), _onset_of(d.onset, n)
+        )
+        logp0[i] = _changepoint_offsets!(
+            view(logp, :, :, i), none, cp, size(sm1.B, 2) > 0 ? d.data.ux[n] : nothing
         )
     end
     return changepoint_chunk(
@@ -386,9 +470,15 @@ function _changepoint_posterior(
     )
 end
 
-#= The statistics of an E-step, summed over trials: each regime's transitions
-(regressors `[x_{t-1}; 1; u_{t-1}]`), the emission (`[x_t; 1; v_t]`), the initial
-state and the jumps. `init` and `emission` read the shared parts. =#
+#= The statistics of an E-step, summed over trials: counts (`_n`), and moments of the
+regressors (`_xx`), of the regressors with the outcomes (`_xy`) and of the outcomes
+(`_yy`).
+
+  - `dyn_`, one entry per regime: its transitions, with regressors `[x_{t-1}; 1; u_{t-1}]`.
+  - `obs_`: the emission, with regressors `[x_t; 1; v_t]`.
+  - `init_`: the first bin, with regressors `u0`.
+  - `jump_`, one entry per branch: the change's own transition, from the previous state
+    (`p`) to the current one (`c`), when the model has a jump. =#
 struct _ChangepointStats{T<:Real}
     dyn_n::Vector{T}
     dyn_xx::Vector{Matrix{T}}
@@ -525,8 +615,9 @@ function _changepoint_stats(
     return st
 end
 
-#= The E-step over every trial: the statistics (unless `stats = false`), and what
-`keep(trial, post, i)` takes from each trial's posterior. =#
+#= The E-step over every trial. Returns the statistics (left at zero with
+`stats = false`). `keep(n, post, i)` is called for every trial `n`, whose posterior is
+the `i`-th of the chunk's `post`, to copy what the caller needs. =#
 function _changepoint_estep(
     cp::ChangepointLDS{T},
     d::_ChangepointData{T},
@@ -596,13 +687,19 @@ function _changepoint_jump_mstep!(
     return jp
 end
 
+# Write regime `k`'s statistics into `suf`; for `k = 1`, also those of the emission and
+# the initial state, which the regimes share.
 function _changepoint_sufficient!(
-    suf::SufficientStatistics{T}, st::_ChangepointStats{T}, k::Int
+    suf::SufficientStatistics{T}, st::_ChangepointStats{T}, k::Int; warn_on_ridge::Bool=true
 ) where {T<:Real}
     suf.dyn_n = st.dyn_n[k]
     copyto!(suf.dyn_xy, st.dyn_xy[k])
-    suf.dyn_xx[] = pd_gram(copy(st.dyn_xx[k]); name="regime $k's dynamics Gram [x b ux]")
-    suf.dyn_yy[] = pd_gram(copy(st.dyn_yy[k]); name="regime $k's dynamics scatter")
+    suf.dyn_xx[] = pd_gram(
+        copy(st.dyn_xx[k]); name="regime $k's dynamics Gram [x b ux]", warn_on_ridge
+    )
+    suf.dyn_yy[] = pd_gram(
+        copy(st.dyn_yy[k]); name="regime $k's dynamics scatter", warn_on_ridge
+    )
     k == 1 || return suf
     suf.init_n = st.init_n[]
     suf.init_xy[1, :] .= st.init_x
@@ -616,54 +713,164 @@ function _changepoint_sufficient!(
     return suf
 end
 
-#= The M-step: each regime's `[A b B]` and `Q`, the shared emission and initial
-state, by the LDS's own updates on the statistics; the jump; the hazard. A regime
-with less than `D + 1` transitions of weight keeps its dynamics, which its
-statistics do not determine. =#
+#= The M-step. The LDS's own updates give each regime's `[A b B]` and `Q`, and the
+shared emission and initial state, from the statistics. The jump and the prior over the
+change follow. A regime whose transitions have a total weight below `D + 1` is starved:
+its statistics do not determine its dynamics, so it keeps those it has. =#
 function _changepoint_mstep!(
     cp::ChangepointLDS{T},
     st::_ChangepointStats{T},
     d::_ChangepointData{T},
     w,
     w0,
-    suf::SufficientStatistics{T},
+    sufs::AbstractVector,
     sws::SmoothWorkspace{T},
 ) where {T<:Real}
-    lds1 = cp.LDSs[1]
-    for k in eachindex(cp.LDSs)
-        starved = st.dyn_n[k] < lds1.latent_dim + 1
+    _changepoint_regimes_mstep!(cp, st, sufs, sws)
+    cp.jump === nothing || _changepoint_jump_mstep!(cp.jump, st)
+    _changepoint_hazard_mstep!(cp.hazard, d.uz, d.branch, d.onset, w, w0)
+    _changepoint_gauge_step!(cp, sufs[1])
+    return cp
+end
+
+_changepoint_starved(cp, st) = [n < cp.LDSs[1].latent_dim + 1 for n in st.dyn_n]
+
+function _changepoint_regimes_mstep!(
+    cp::ChangepointLDS{T},
+    st::_ChangepointStats{T},
+    sufs::AbstractVector,
+    sws::SmoothWorkspace{T},
+) where {T<:Real}
+    lds1, suf = cp.LDSs[1], sufs[1]
+    for (k, starved) in enumerate(_changepoint_starved(cp, st))
         starved && k > 1 && continue
         _changepoint_sufficient!(suf, st, k)
         if !starved
             update_A_b!(cp.LDSs[k], suf, sws)
             update_Q!(cp.LDSs[k], suf, sws)
         end
-        k == 1 || continue
-        update_initial_state_mean!(lds1, suf)
-        update_initial_state_covariance!(lds1, suf, sws)
-        update_C_d!(lds1, suf, sws)
-        update_R!(lds1, suf, sws)
+        if k == 1                       # what the regimes share
+            update_initial_state_mean!(lds1, suf)
+            update_initial_state_covariance!(lds1, suf, sws)
+            update_C_d!(lds1, suf, sws)
+            update_R!(lds1, suf, sws)
+        end
     end
     for lds in cp.LDSs[2:end], field in (:x0, :P0, :B0)
         copyto!(getproperty(lds.state_model, field), getproperty(lds1.state_model, field))
     end
-    cp.jump === nothing || _changepoint_jump_mstep!(cp.jump, st)
-    _changepoint_hazard_mstep!(cp.hazard, d.uz, d.branch, d.onset, w, w0)
     return cp
+end
+
+# Only a model with a constrained or kernel-prior emission has a gauge step.
+_changepoint_gauge_step!(::ChangepointLDS, suf) = nothing
+
+# ----------------------------------------------------------------------------
+# A constrained or kernel-prior emission: the shared-emission SLDS's updates
+# ----------------------------------------------------------------------------
+
+# Every regime's statistics; the first regime's also hold those of the emission and the
+# initial state. A starved regime's statistics are written without a warning about their
+# rank, because nothing is fitted to them.
+function _changepoint_sufficients!(cp, sufs::AbstractVector, st::_ChangepointStats)
+    for (k, starved) in enumerate(_changepoint_starved(cp, st))
+        _changepoint_sufficient!(sufs[k], st, k; warn_on_ridge=!starved)
+    end
+    return sufs
+end
+
+function _changepoint_regimes_mstep!(
+    cp::_StructuredChangepointLDS{T},
+    st::_ChangepointStats{T},
+    sufs::AbstractVector,
+    sws::SmoothWorkspace{T},
+) where {T<:Real}
+    _changepoint_sufficients!(cp, sufs, st)
+    _shared_emission_mstep!(cp.LDSs, sufs, sufs[1], sws; held=_changepoint_starved(cp, st))
+    return cp
+end
+
+function _changepoint_gauge_step!(cp::_StructuredChangepointLDS, suf::SufficientStatistics)
+    map = _shared_emission_gauge(cp.LDSs, suf)
+    map === nothing || _apply_changepoint_gauge!(cp, map)
+    return nothing
+end
+
+"""
+    _apply_changepoint_gauge!(cp, T)
+
+Rewrite a changepoint model with a constrained or kernel-prior emission for the
+latents `T x` ([`_apply_shared_emission_gauge!`](@ref)), including the jump `(gⱼ, Vⱼ)`
+and the priors on its covariances. The likelihood does not change, and neither do the
+objective's terms for the dynamics. The prior over the change does not involve the
+latents.
+"""
+function _apply_changepoint_gauge!(
+    cp::_StructuredChangepointLDS, T::AbstractMatrix{R}
+) where {R<:Real}
+    _apply_shared_emission_gauge!(cp.LDSs, T)
+    jp = cp.jump
+    jp === nothing && return nothing
+    D = size(T, 1)
+    congruent(M) = Matrix(Symmetric(T * M * T'))
+    jp.g .= T * jp.g
+    for j in eachindex(jp.V)
+        prior = jp.V_prior[j]
+        jp.V[j] .= congruent(jp.V[j])
+        jp.V_prior[j] = IWPrior(; Ψ=congruent(prior.Ψ), ν=prior.ν)
+        cp.LDSs[1].state_model.gauge.logprior_offset += (prior.ν + D + 1) * logabsdet(T)[1]
+    end
+    return nothing
+end
+
+#= Prepare a model with a kernel-prior emission that has no `q(H)` yet, as
+`_start_kernel_fit!` does for an LDS: put the starting model in the unit-moment gauge,
+fit the prior's weights to the starting loading, and compute the first `q(H)`. =#
+_start_changepoint_fit!(::ChangepointLDS, d, sufs; start_rounds::Int=30) = nothing
+function _start_changepoint_fit!(
+    cp::_StructuredChangepointLDS, d, sufs; start_rounds::Int=30
+)
+    om = cp.LDSs[1].obs_model
+    (om.prior === nothing || om.posterior !== nothing) && return nothing
+    function estep()
+        return _changepoint_sufficients!(
+            cp, sufs, _changepoint_estep(cp, d, Returns(nothing))
+        )
+    end
+    estep()
+    if om.gauge !== :none && all(_gauge_is_free, cp.LDSs)
+        map = _moment_gauge(cp.LDSs[1], sufs[1])
+        if map !== nothing
+            _apply_changepoint_gauge!(cp, map)
+            estep()
+        end
+    end
+    _start_shared_loading!(cp.LDSs, sufs[1]; start_rounds)
+    return nothing
+end
+
+#= Give the kernel priors on the regimes' dynamics and on `R` their first posteriors,
+from the statistics of an E-step (`_start_shared_emission_priors!`). Returns whether the
+model has any; if so, the E-step must run again, because its scores were computed
+without those posteriors. =#
+_start_changepoint_priors!(::ChangepointLDS, st, sufs) = false
+function _start_changepoint_priors!(cp::_StructuredChangepointLDS, st, sufs)
+    any(_uses_kernel_noise_or_fixed_loading, cp.LDSs) || return false
+    _changepoint_sufficients!(cp, sufs, st)
+    _start_shared_emission_priors!(cp.LDSs, sufs, sufs[1])
+    return true
 end
 
 """
     _changepoint_logprior(cp) -> T
 
-The log density of the parameters' priors (each up to a constant): the regimes'
-dynamics, the shared emission and initial state once, the change's prior and the
-jump's covariances.
+The log density of the parameters' priors, each up to a constant: those on every
+regime's dynamics, on the shared emission and initial state (counted once), on the
+parameters of the hazard and on the jump's covariances. A parameter with a kernel prior
+has a posterior `q`, and contributes the bound's term `E[log p] + H[q]` instead.
 """
-function _changepoint_logprior(cp::ChangepointLDS{T}) where {T<:Real}
-    lds1 = cp.LDSs[1]
-    tied = _resolve_tied_params(lds1.state_model, lds1.obs_model, (:C, :d, :D, :R))
-    cell_slot = [[1] for _ in 1:last(last(_obs_slot_ordinals(lds1.obs_model)))]
-    total = _slds_units_prior_logdensity(cp.LDSs, cell_slot, length(cp.LDSs), tied, T)
+function _changepoint_logprior(cp::ChangepointLDS)
+    total = _changepoint_regimes_logprior(cp)
     total += _hazard_logprior(cp.hazard)
     if cp.jump !== nothing
         total += sum(iw_logprior_term(V, p) for (V, p) in zip(cp.jump.V, cp.jump.V_prior))
@@ -671,18 +878,32 @@ function _changepoint_logprior(cp::ChangepointLDS{T}) where {T<:Real}
     return total
 end
 
+function _changepoint_regimes_logprior(cp::ChangepointLDS{T}) where {T<:Real}
+    lds1 = cp.LDSs[1]
+    tied = _resolve_tied_params(lds1.state_model, lds1.obs_model, (:C, :d, :D, :R))
+    cell_slot = [[1] for _ in 1:last(last(_obs_slot_ordinals(lds1.obs_model)))]
+    return _slds_units_prior_logdensity(cp.LDSs, cell_slot, length(cp.LDSs), tied, T)
+end
+function _changepoint_regimes_logprior(cp::_StructuredChangepointLDS)
+    return _shared_emission_logprior(cp.LDSs)
+end
+
 # ----------------------------------------------------------------------------
 # Fit
 # ----------------------------------------------------------------------------
 
 function _param_snapshot(cp::ChangepointLDS)
-    return ([_param_snapshot(l) for l in cp.LDSs], deepcopy(cp.hazard), deepcopy(cp.jump))
+    # one deepcopy of everything, so that the objects that the regimes share stay shared
+    states = [lds.state_model for lds in cp.LDSs]
+    return deepcopy((states, cp.LDSs[1].obs_model, cp.hazard, cp.jump))
 end
 
 function _restore_params!(cp::ChangepointLDS, snap::Tuple)
-    foreach(_restore_params!, cp.LDSs, snap[1])
-    _copy_model!(cp.hazard, snap[2])
-    cp.jump === nothing || _copy_model!(cp.jump, snap[3])
+    states, om, hazard, jump = snap
+    foreach((lds, sm) -> _copy_model!(lds.state_model, sm), cp.LDSs, states)
+    _copy_model!(cp.LDSs[1].obs_model, om)
+    _copy_model!(cp.hazard, hazard)
+    cp.jump === nothing || _copy_model!(cp.jump, jump)
     return cp
 end
 
@@ -703,17 +924,29 @@ last entry is the objective at the returned parameters.
 - `uz`: the inputs to the time of the change, in the shape of `ux`: column `t` acts
   on the transition `t → t + 1`. A covariate of the trial is constant over its
   columns, and a [`ChangepointDiffusion`](@ref) takes no others.
-- `branch`: per trial, the regime (`2` to `K`) it changes to if it changes, or `0`
-  when that is not known. `nothing` (the default) leaves every trial free.
+- `branch`: per trial, the regime (`2` to `K`) to which it changes if it changes, or
+  `0` when that is not known. With `nothing` (the default) no trial's branch is known.
 - `onset`: per trial (or one for all), the bin from which the trial can change: the
   earliest change is the transition `onset → onset + 1`, and a diffusion starts at
   `onset`. The first bin by default.
+
+With a constrained or kernel-prior emission the fit is variational EM, as it is for an
+LDS with that emission. The loading, and `A`, `B`, `Q` and `R` where they have kernel
+priors, have posteriors, and the objective is the bound over those posteriors. The
+E-step is still exact given them. `start_rounds` is the maximum number of rounds in
+which the emission's kernel weights are fitted to the starting loading. With the
+emission's `gauge = :bound` the bound never falls while the priors' trees are held;
+`gauge = :moment` can lower it.
+
+`callback(cp, iter)` is called at every scored iterate, before its M-step; returning
+`true` stops the fit there. It may read the model but must not change it.
 
 `tol` (nats) and `rtol` stop the fit as they do for a `LinearDynamicalSystem`.
 With `y_test` (and `ux0_test`, `ux_test`, `uy_test`, `uz_test`, `branch_test`,
 `onset_test`) the held-out trials are scored every `test_every` iterations and a
 [`FitTrace`](@ref) is returned; `early_stopping`, `patience`, `min_delta` and
-`restore_best` are as there. The result does not depend on the number of threads.
+`restore_best` are as for a `LinearDynamicalSystem`. The result does not depend on the
+number of threads.
 """
 function fit!(
     cp::ChangepointLDS{T},
@@ -728,6 +961,8 @@ function fit!(
     tol::Real=1e-6,
     rtol::Real=0.0,
     progress::Bool=true,
+    start_rounds::Int=30,
+    callback=nothing,
     y_test=nothing,
     ux0_test=nothing,
     ux_test=nothing,
@@ -770,7 +1005,7 @@ function fit!(
     sws = SmoothWorkspace(
         T, lds1.latent_dim, lds1.obs_dim, 2; ux_dim=lds1.ux_dim, uy_dim=lds1.uy_dim
     )
-    suf = _initialize_td_sufficient_statistics(T, lds1, d.data.tsteps)
+    sufs = [_initialize_td_sufficient_statistics(T, l, d.data.tsteps) for l in cp.LDSs]
     loglik, w0 = zeros(T, ntrials), zeros(T, ntrials)
     w = Vector{Matrix{T}}(undef, ntrials)
     function keep(n, post, i)
@@ -785,18 +1020,24 @@ function fit!(
         nothing
     end
     trace = T[]
+    _start_changepoint_fit!(cp, d, sufs; start_rounds)
     for iter in 1:max_iter
         st = _changepoint_estep(cp, d, keep)
+        if iter == 1 && _start_changepoint_priors!(cp, st, sufs)
+            st = _changepoint_estep(cp, d, keep)
+        end
         push!(trace, sum(loglik) + _changepoint_logprior(cp))
         _holdout_due(monitor, iter) &&
             _holdout_record!(monitor, cp, iter; train_elbo=trace[iter])
+        stop = callback !== nothing && callback(cp, iter) === true
         # The returned parameters are always the last scored ones.
-        if _holdout_stop(monitor) ||
+        if stop ||
+            _holdout_stop(monitor) ||
             iter == max_iter ||
             _em_converged(trace, iter, tol, rtol)
             break
         end
-        _changepoint_mstep!(cp, st, d, w, w0, suf, sws)
+        _changepoint_mstep!(cp, st, d, w, w0, sufs, sws)
         prog === nothing || next!(prog)
     end
     prog === nothing || finish!(prog)
@@ -812,6 +1053,10 @@ end
 
 Each trial's exact log-likelihood `log p(y)`, summed over every time and branch of
 its change. With a known `branch` it is the likelihood given that branch.
+
+With a constrained or kernel-prior emission each entry is instead the trial's part of
+the bound, which [`elbo`](@ref) sums: `log ∫ exp E_q[log p(y, x, change | θ)]`, with the
+expectation over the parameters' posteriors.
 """
 function trial_elbos(
     cp::ChangepointLDS,
@@ -831,21 +1076,65 @@ end
 """
     loglikelihood(cp::ChangepointLDS, y; ux0, ux, uy, uz, branch, onset)
 
-The exact log-likelihood of the trials, without the parameters' priors.
+The exact log-likelihood of the trials, without the parameters' priors. With a
+constrained or kernel-prior emission it is the likelihood at the posterior means (the
+loading `obs_model.C`, and each regime's `A`, `B` and `Q` as stored). Like an LDS's with
+that emission, this score ignores the uncertainty of the parameters.
 """
-StatsAPI.loglikelihood(cp::ChangepointLDS, y; kwargs...) =
-    sum(trial_elbos(cp, y; kwargs...))
+function StatsAPI.loglikelihood(cp::ChangepointLDS, y; kwargs...)
+    return sum(trial_elbos(_plugin_changepoint(cp), y; kwargs...))
+end
+
+# The changepoint model with a plain Gaussian emission at the posterior means,
+# without priors on the regimes, sharing every array, the change's prior and the jump.
+_plugin_changepoint(cp::ChangepointLDS) = cp
+function _plugin_changepoint(cp::_StructuredChangepointLDS{T}) where {T<:Real}
+    om = cp.LDSs[1].obs_model
+    plain = GaussianObservationModel(;
+        C=om.C, R=om.R, d=om.d, D=om.D, R_diagonal=om.R_diagonal, R_blocks=om.R_blocks
+    )
+    ldss = map(cp.LDSs) do lds
+        sm = lds.state_model
+        plain_sm = GaussianStateModel(;
+            A=sm.A, Q=sm.Q, b=sm.b, x0=sm.x0, P0=sm.P0, B0=sm.B0, B=sm.B
+        )
+        LinearDynamicalSystem{T,typeof(plain_sm),typeof(plain)}(
+            plain_sm,
+            plain,
+            lds.latent_dim,
+            lds.obs_dim,
+            lds.ux_dim,
+            lds.uy_dim,
+            lds.fit_bool[1:6],
+        )
+    end
+    return ChangepointLDS(ldss, cp.hazard, cp.jump)
+end
 
 """
     elbo(cp::ChangepointLDS, y; ux0, ux, uy, uz, branch, onset)
 
-What [`fit!`](@ref fit!(::ChangepointLDS, ::Any)) maximizes: the exact
-log-likelihood plus the log-prior of the parameters. The bound is tight.
+The objective that [`fit!`](@ref fit!(::ChangepointLDS, ::Any)) maximizes: the exact
+log-likelihood plus the log-prior of the parameters. With a constrained or kernel-prior
+emission it is a lower bound instead, whose only gap comes from the parameters'
+posteriors: it is tight in the latents and in the change.
 """
 function elbo(cp::ChangepointLDS, y; depends_on=nothing, kwargs...)
     depends_on === nothing ||
         throw(ArgumentError("depends_on is not available in a changepoint LDS"))
-    return loglikelihood(cp, y; kwargs...) + _changepoint_logprior(cp)
+    _require_started_priors(cp)
+    return sum(trial_elbos(cp, y; kwargs...)) + _changepoint_logprior(cp)
+end
+
+_require_started_priors(::ChangepointLDS) = nothing
+function _require_started_priors(cp::_StructuredChangepointLDS)
+    _shared_emission_priors_started(cp.LDSs) || throw(
+        ArgumentError(
+            "the kernel priors on this model's dynamics (or R) have no posteriors yet, " *
+            "which its bound needs; fit it first (fit!), or score it with loglikelihood",
+        ),
+    )
+    return nothing
 end
 
 """
@@ -866,6 +1155,10 @@ The exact posterior of a [`ChangepointLDS`](@ref) at its current parameters. A
 
 For a single trial given as a matrix, `x`, `γ`, `change`, `no_change` and `p` are
 that trial's own.
+
+With a constrained or kernel-prior emission this is the variational posterior, given
+the parameters' posteriors, and `trial_loglik` holds the values of
+[`trial_elbos`](@ref).
 """
 function smooth(
     cp::ChangepointLDS{T},
@@ -891,7 +1184,7 @@ function smooth(
         no_change[n] = post.w0[i]
         loglik[n] = post.loglik[i]
         if return_cov
-            cov = copy(post.xx)          # one trial per chunk
+            cov = copy(post.xx)          # with `return_cov` each chunk is one trial
             for t in axes(cov, 3)
                 xt = view(x[n], :, t)
                 cov[:, :, t] .= _symmetrized(view(cov, :, :, t) .- xt .* xt')
@@ -994,4 +1287,15 @@ end
 
 function Random.rand(cp::ChangepointLDS, tsteps::AbstractVector{<:Integer}; kwargs...)
     return rand(Random.default_rng(), cp, tsteps; kwargs...)
+end
+
+# ----------------------------------------------------------------------------
+# Accessors of a constrained or kernel-prior emission, as the shared-emission SLDS's
+# ----------------------------------------------------------------------------
+
+kernel_weights(cp::_StructuredChangepointLDS) = _shared_emission_weights(cp.LDSs)
+kernel_priors(cp::_StructuredChangepointLDS) = _shared_emission_kernel_priors(cp.LDSs)
+kernel_unit_steps(cp::_StructuredChangepointLDS) = _shared_emission_unit_steps(cp.LDSs)
+function emission_posterior(cp::_StructuredChangepointLDS)
+    return emission_posterior(cp.LDSs[1].obs_model)
 end

@@ -1,16 +1,20 @@
 #=============================================================================
-When a ChangepointLDS changes, and to which branch: the prior over the change.
+The prior over the change of a ChangepointLDS: when a trial changes, and to which
+branch. Branch `j` is regime `j + 1`.
 
-The E-step needs only each trial's log prior over the change, so a prior is any
-subtype of `AbstractChangepointHazard` with a field `W` (`branches × inputs`) and
-these methods:
+The E-step needs only each trial's log prior over the change. A new kind of prior is
+therefore a subtype of `AbstractChangepointHazard` with a field `W`
+(`branches × inputs`) and these methods:
 
-    _changepoint_logpriors(hz, uz, tsteps, branch, onset)  -> (logp, logp0)
+    _changepoint_logpriors(hz, uz, tsteps, branch, onset) -> (logp, logp0)
+                                     one trial's log prior, over the changes and of none
     _changepoint_hazard_mstep!(hz, uz, branch, onset, w, w0)
-    _hazard_logprior(hz)                 the log density of its parameters' priors
-    _validate_hazard(hz, branches)
+                                     update its parameters from the changes' posterior
+    _hazard_logprior(hz)             the log density of its parameters' own priors
+    _validate_hazard(hz, branches)   check its sizes and values
     _validate_hazard_inputs(hz, uz, tsteps, onset)
-    _reorder_branches!(hz, order)
+                                     check the inputs (by default, accept any)
+    _reorder_branches!(hz, order)    renumber its branches
 
 `ChangepointHazard` is a logistic hazard per bin; `ChangepointDiffusion` is the
 first passage of a diffusion to a bound (an inverse Gaussian time).
@@ -29,7 +33,8 @@ _branch_of(branch::AbstractVector{Int}, n::Int) = branch[n]
 _onset_of(onset::Nothing, n::Int) = 1
 _onset_of(onset::AbstractVector{Int}, n::Int) = onset[n]
 
-# The branches a trial can take: all of them, or the one that is known.
+# The branches to which a trial can change: all of them, or the one that is known. A
+# known `branch` is given as its regime, `2` to `K`, and an unknown one as `0`.
 _open_branches(branch::Int, B::Int) = branch > 0 ? ((branch - 1):(branch - 1)) : (1:B)
 
 function _validate_hazard_sizes(hz::AbstractChangepointHazard, B::Int, vectors)
@@ -54,10 +59,10 @@ _validate_hazard_inputs(::AbstractChangepointHazard, uz, tsteps, onset) = nothin
 When a [`ChangepointLDS`](@ref) changes, and to which branch: a multinomial
 logistic (competing-risks) hazard in discrete time. Given no change before it, a
 trial changes to branch `j` at the transition `t − 1 → t` with probability
-`exp(η[j]) / (1 + Σ exp(η))`, `η = h0 + W * uz[:, t − 1]`. The hazard need not
-sum to certain change: what is left at the end of a trial is the probability
-that it never changed. For a change whose time is the first passage of a
-diffusion, see [`ChangepointDiffusion`](@ref).
+`exp(η[j]) / (1 + Σ exp(η))`, where `η = h0 + W * uz[:, t − 1]`. A trial does not
+have to change: the probability that remains at the end of the trial is that of no
+change. For a change whose time is the first passage of a diffusion, see
+[`ChangepointDiffusion`](@ref).
 
 # Fields
 - `h0` (`branches`): the log-odds of each branch against no change, per bin.
@@ -102,8 +107,9 @@ function _reorder_branches!(hz::ChangepointHazard, order::AbstractVector{Int})
     return hz
 end
 
-#= One trial's log prior over the change, `(T − 1) × B`, and that of no change. A
-known branch rules the others out, and the bins before the onset every branch. =#
+#= One trial's log prior over the change, `(T − 1) × B`, and the log prior of no
+change. A known branch excludes the other branches, and no trial can change before its
+onset. =#
 function _changepoint_logpriors(
     hz::ChangepointHazard{T}, uz::AbstractMatrix{T}, tsteps::Int, branch::Int, onset::Int
 ) where {T<:Real}
@@ -117,9 +123,10 @@ function _changepoint_logpriors(
     return changepoint_logprior(η)
 end
 
-#= The hazard's objective, and its gradient and negative Hessian when asked:
-`Σ_n Σ_t [Σ_j w[t, j] η_j − r_t log(1 + Σ exp η)]` less the ridge, `r_t` the
-probability of no change before `t`. `θ` stacks the branches, each `[h0; W]`. =#
+#= The hazard's objective and, with `curvature = true`, its gradient and negative
+Hessian. The objective is `Σ_n Σ_t [Σ_j w[t, j] η_j − r_t log(1 + Σ exp η)]` minus the
+ridge penalty, where `r_t` is the posterior probability of no change before `t`. Each
+column of `θ` is one branch's `[h0; W]`. =#
 function _hazard_objective(
     hz::ChangepointHazard{T},
     θ::AbstractMatrix{T},
@@ -178,13 +185,14 @@ end
     _changepoint_hazard_mstep!(hazard, uz, branch, onset, w, w0)
 
 The M-step of the prior over the change, from the posterior of each trial's change
-(`w[n]`, `(T − 1) × B`, and `w0[n]`, no change), with each trial's known `branch` and
-`onset` (or `nothing`). It never lowers the objective.
+(`w[n]`, `(T − 1) × B`, and the probability `w0[n]` of no change), with each trial's
+known `branch` and `onset` (or `nothing`). It never lowers the objective.
 
 For a [`ChangepointHazard`](@ref) it is a ridge-penalized multinomial logistic
-regression of the change on `[1; uz]`: strictly concave, by Newton's method with a
-line search. For a [`ChangepointDiffusion`](@ref) it is a censored inverse Gaussian
-regression, by BFGS.
+regression of the change on `[1; uz]`, a strictly concave problem that is solved by
+Newton's method with a line search. For a [`ChangepointDiffusion`](@ref) it is a
+regression of inverse Gaussian times, censored by the ends of the trials, which is
+solved by BFGS.
 """
 function _changepoint_hazard_mstep!(
     hz::ChangepointHazard{T},
@@ -232,8 +240,8 @@ reaches a bound. From the trial's onset, a Brownian motion with drift
 `v = v0 + W * uz` and unit variance per unit of time starts at zero, and the trial
 changes when it first reaches the bound `a`. With a positive drift the time of the
 change is inverse Gaussian, with mean `a / v` and shape `a²`; with a drift of zero or
-less the bound may never be reached. Either way, what is left at the end of the trial
-is the probability that the trial did not change.
+less the bound may never be reached. Either way, a trial that ends before its
+accumulator reaches the bound does not change.
 
 With several branches, each has its own accumulator, bound and drift. They race, and
 the trial changes to the branch whose accumulator arrives first. With a known
@@ -339,9 +347,10 @@ function _changepoint_logpriors(
     return logp, logp0
 end
 
-#= Trials with the same drift inputs and the same branches share their prior, so the
-M-step needs only their summed posterior: `change[s, j]`, a change to branch `j` in
-step `s` after the onset, and `none[s]`, no change in a trial that ends after `s`. =#
+#= Trials with the same drift inputs `u` and the same possible branches have the same
+prior, so the M-step needs only the sums of their posteriors: `change[s, j]` for a
+change to branch `j` in step `s` after the onset, and `none[s]` for no change in the
+trials that end `s` steps after the onset. =#
 struct _DiffusionGroup{T<:Real}
     u::Vector{T}
     branches::UnitRange{Int}
@@ -376,11 +385,11 @@ function _diffusion_groups(
     return groups
 end
 
-# Posterior mass below this is no evidence, and is not worth a quadrature.
+# The M-step skips the quadrature for a change with less posterior mass than this.
 const _NEGLIGIBLE_MASS = 1e-12
 
-#= The objective and its gradient in `θ`, whose columns are the branches'
-`[log a; v0; W]`. Every group's part is computed apart and summed in order, so the
+#= The objective and its gradient in `θ`. Each column of `θ` is one branch's
+`[log a; v0; W]`. The groups are computed in parallel but summed in order, so the
 result does not depend on the number of threads. =#
 function _diffusion_objective(
     hz::ChangepointDiffusion{T},
@@ -428,9 +437,10 @@ function _diffusion_objective(
     return value, grad
 end
 
-#= The curvature of the objective as if every trial's time were observed (a trial
-without a change, its end): the density of the first passage is log-concave in
-`(a, v)`, so this is positive definite. It scales the first step of BFGS. =#
+#= An approximate curvature of the objective, which scales the first step of BFGS. It
+treats every change as if its time were observed, and a trial without a change as if it
+arrived at its end. The density of the first passage is log-concave in `(a, v)`, so
+this matrix is positive definite. =#
 function _diffusion_curvature(
     hz::ChangepointDiffusion{T}, groups::AbstractVector{_DiffusionGroup{T}}
 ) where {T<:Real}

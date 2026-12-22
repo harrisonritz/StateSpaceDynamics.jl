@@ -82,7 +82,7 @@ mutable struct KernelIWPrior{T<:Real,P<:KernelPrior{T}}
     # or bins, plus a paired matrix-normal prior's width): the training data's,
     # or a held-out set's while it is scored. A shared-emission SLDS prices the
     # data's terms per timestep instead, so its count is the prior's side only
-    # (`_slds_set_prior_counts!`)
+    # (`_shared_emission_prior_counts!`)
     count::T
     iteration::Int
 end
