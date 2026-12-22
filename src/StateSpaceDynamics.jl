@@ -8,10 +8,10 @@ using PDMats
 using Random
 using SparseArrays
 
-using Optim: Optim, optimize, LBFGS
-using LineSearches: HagerZhang, LineSearchException
+using Optim: Optim, optimize, BFGS, LBFGS
+using LineSearches: BackTracking, HagerZhang, InitialStatic, LineSearchException
 using ProgressMeter: Progress, next!, finish!
-using SpecialFunctions: loggamma, digamma
+using SpecialFunctions: digamma, erfc, erfcx, loggamma
 using Statistics: mean
 using StatsAPI: StatsAPI
 import StatsAPI: loglikelihood, fit!, nobs, nullloglikelihood, r2
@@ -28,6 +28,8 @@ include("numerics/optimization.jl")        # line search + Newton
 include("numerics/block_tridiagonal.jl")   # BTD workspace + solver/inverse
 include("numerics/cov_update.jl")          # info_update! + CovUpdateCache
 include("numerics/riccati.jl")             # LQR gain/affine sweeps + their adjoint
+include("numerics/first_passage.jl")       # racing diffusions: a change's prior
+include("numerics/changepoint.jl")         # exact changepoint E-step (two-filter)
 include("numerics/rqspline.jl")            # monotonic rational-quadratic splines
 
 # Conjugate priors — defined first because model structs reference IWPrior/MNPrior
@@ -104,6 +106,10 @@ include("lds/slds_sample_boundaries.jl")   # `rand` with boundary factors
 # above, so its signatures need all of their types to exist.
 include("lds/trial_elbo.jl")
 
+# At most one change of dynamics per trial: exact EM.
+include("lds/changepoint_timing.jl")
+include("lds/changepoint_lds.jl")
+
 # Group priors across fits (docs/dev/group-priors/PLAN.md): the exact marginal
 # curvature of one fit, and summaries of its kernel prior's weights.
 include("lds/marginal_information.jl")
@@ -121,6 +127,8 @@ export InvalidProbabilityVectorError, NumericalStabilityError
 # Models and Types
 export ProbabilisticPCA, SLDS, LinearDynamicalSystem
 export set_boundaries!
+export ChangepointLDS, ChangepointJump, changepoint_lds
+export AbstractChangepointHazard, ChangepointHazard, ChangepointDiffusion
 export set_schedule_boundaries!, set_gref_gate!, LQRSwitch
 export AbstractStateModel, AbstractGaussianStateModel, AbstractObservationModel
 export GaussianStateModel, GaussianObservationModel, PoissonObservationModel
@@ -139,7 +147,8 @@ export ConstrainedGaussianObservationModel, KernelGaussianObservationModel
 export ConstrainedKernelGaussianObservationModel, StructuredGaussianObservationModel
 export LoadingPosterior, emission_posterior
 export shared_emission_slds, regime_priors, kernel_priors
-export NuisanceBlock, NuisanceLDS, NuisanceNoisePrior, NuisanceDynamicsPrior, joint_model, nuisance_cross
+export NuisanceBlock,
+    NuisanceLDS, NuisanceNoisePrior, NuisanceDynamicsPrior, joint_model, nuisance_cross
 
 # Group priors across fits (docs/dev/group-priors/PLAN.md)
 export information_cache, marginal_nll, marginal_score, transform_latents!

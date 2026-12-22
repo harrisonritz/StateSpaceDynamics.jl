@@ -1,8 +1,9 @@
 # API Reference
 
 This page collects the public API of StateSpaceDynamics.jl in one place. The model
-pages ([Linear Dynamical Systems](LinearDynamicalSystems.md) and
-[Switching Linear Dynamical Systems](SLDS.md)) intersperse the same docstrings with
+pages ([Linear Dynamical Systems](LinearDynamicalSystems.md),
+[Switching Linear Dynamical Systems](SLDS.md) and
+[Changepoint Linear Dynamical Systems](ChangepointLDS.md)) intersperse the same docstrings with
 theory and usage notes.
 
 ```@index
@@ -14,6 +15,7 @@ Pages = ["api.md"]
 ```@docs; canonical = false
 LinearDynamicalSystem
 SLDS
+ChangepointLDS
 GaussianStateModel
 GaussianObservationModel
 PoissonObservationModel

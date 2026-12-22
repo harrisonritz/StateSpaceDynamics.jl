@@ -1,0 +1,150 @@
+# Changepoint Linear Dynamical Systems
+
+```@meta
+CurrentModule = StateSpaceDynamics
+```
+
+A **changepoint linear dynamical system** is a switching LDS whose trials change
+regime at most once. Every trial starts in regime 1. It may change to one of the
+regimes ``2, \dots, K``, and then stays there until it ends. Use it when an event
+inside each trial, at a time that you do not observe, changes the dynamics: a
+decision, for example, or the start of a movement.
+
+Because a trial of ``T`` bins can change in only ``(T - 1)(K - 1)`` ways, or not at
+all, the likelihood is a finite sum. It is computed exactly, without the
+variational approximation that an [`SLDS`](@ref) needs.
+
+```@docs
+ChangepointLDS
+changepoint_lds
+```
+
+## The model
+
+```math
+\begin{aligned}
+x_1 &\sim \mathcal{N}(x_0, P_0) \\
+x_t &\sim \mathcal{N}(A_1 x_{t-1} + b_1 + B_1 u_{t-1},\; Q_1) && t < \tau \\
+x_t &\sim \mathcal{N}(A_j x_{t-1} + b_j + B_j u_{t-1},\; Q_j) && t \ge \tau \\
+y_t &\sim \mathcal{N}(C x_t + d + D v_t,\; R)
+\end{aligned}
+```
+
+The trial changes to regime ``j`` at the transition into bin ``\tau``. The emission
+and the initial state are shared by the regimes. The prior over ``(\tau, j)`` is one
+of the two below, and both can depend on inputs `uz` that differ from trial to trial.
+
+### A hazard at each bin
+
+Given no change before it, the transition into bin ``t`` changes to regime ``j`` with
+the probability
+
+```math
+\frac{\exp \eta_{j}}{1 + \sum_i \exp \eta_{i}}, \qquad
+\eta_{j} = h_{0j} + W_j\, z_{t-1},
+```
+
+where ``z`` is `uz`, which may vary within the trial.
+
+```@docs
+ChangepointHazard
+```
+
+### The first passage of a diffusion
+
+An accumulator starts at zero at the trial's onset, with the drift
+``v_j = v_{0j} + W_j z`` and unit variance per unit of time, and the trial changes when
+it first reaches the bound ``a_j``. With a positive drift the time of the change has an
+inverse Gaussian distribution, with mean ``a_j / v_j`` and shape ``a_j^2``. With
+several regimes to change to, their accumulators race. The probability of each bin is
+the integral of the density of the first arrival over that bin, by Gauss–Legendre
+quadrature. The inputs must be constant within a trial.
+
+```@docs
+ChangepointDiffusion
+AbstractChangepointHazard
+```
+
+### The state at the change
+
+By default the state is continuous across the change, and only its dynamics are new.
+With `jump = :kick` or `:reset`, the transition of the change itself displaces the state
+or draws a new one.
+
+```@docs
+ChangepointJump
+```
+
+## Fitting
+
+A Kalman filter under regime 1 gives the evidence of the bins before every possible
+change, and a backward information filter under each other regime gives that of the
+bins after it. The two are joined at the change by a Gaussian integral, so the exact
+likelihood and the posterior over the change cost about ``K`` Kalman smoothers, linear
+in the length of the trial. EM therefore draws nothing at random, its objective never
+falls, and its result does not depend on the number of threads.
+
+EM can still end in a local optimum, and one of them needs watching for: if a regime
+explains no trial at the start, its probability shrinks at every iteration until no
+trial changes to it. Start each regime from dynamics that describe some part of the
+data, fit from several starts, keep the one with the highest log-likelihood, and check
+the share of trials that change (`1 .- smooth(cp, y).no_change`).
+
+```@docs
+fit!(cp::ChangepointLDS{T}, y) where {T<:Real}
+smooth(cp::ChangepointLDS, y)
+trial_elbos(cp::ChangepointLDS, y)
+loglikelihood(cp::ChangepointLDS, y)
+elbo(cp::ChangepointLDS, y)
+Random.rand(rng::AbstractRNG, cp::ChangepointLDS{T}, tsteps::AbstractVector{<:Integer}) where {T<:Real}
+```
+
+## Example
+
+Trials rotate slowly, and then decay to a fixed point from a time that a covariate of
+the trial moves, through the drift of a diffusion. Time is in seconds, with bins of
+10 ms.
+
+```@example changepoint
+using StateSpaceDynamics, LinearAlgebra, Random, Statistics
+
+rng = Xoshiro(1)
+regime(A, b) = GaussianStateModel(;
+    A=A, b=b, Q=Matrix(0.05I, 2, 2), x0=zeros(2), P0=Matrix(1.0I, 2, 2)
+)
+emission() = GaussianObservationModel(;
+    C=randn(Xoshiro(2), 8, 2), d=zeros(8), R=Matrix(0.2I, 8, 8)
+)
+rotation = 0.98 .* [cos(0.1) -sin(0.1); sin(0.1) cos(0.1)]
+
+timing = ChangepointDiffusion(1, 1; mean=0.25, cv=0.4, dt=0.01)
+timing.W .= 2.0                                   # the covariate raises the drift
+truth = changepoint_lds(
+    emission(), [regime(rotation, zeros(2)), regime([0.8 0.0; 0.0 0.8], [0.4, 0.2])];
+    hazard=timing,
+)
+
+covariate = rand(rng, [-1.0, 1.0], 100)
+uz = [fill(c, 1, 60) for c in covariate]          # constant within each trial
+z, x, y = rand(rng, truth, fill(60, 100); uz=uz)
+
+model = changepoint_lds(
+    emission(), [regime(0.95 .* rotation, zeros(2)), regime(Matrix(0.7I, 2, 2), [0.5, 0.5])];
+    hazard=ChangepointDiffusion(1, 1; mean=0.3, dt=0.01),
+)
+trace = fit!(model, y; uz=uz, max_iter=50, progress=false)
+(bound=model.hazard.a, drift=model.hazard.v0, effect=model.hazard.W)
+```
+
+The posterior of each trial's change follows from `smooth`:
+
+```@example changepoint
+posterior = smooth(model, y; uz=uz)
+changed = 1 .- posterior.no_change
+time = [0.01 * sum((1:59) .* w[:, 1]) / sum(w) for w in posterior.change]
+likely = changed .> 0.5
+(
+    slow=mean(time[likely .& (covariate .< 0)]),
+    fast=mean(time[likely .& (covariate .> 0)]),
+)
+```

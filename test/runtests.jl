@@ -653,6 +653,16 @@ using SSDTest
         include("LinearDynamicalSystems/ObservedInformation.jl")
         include("LinearDynamicalSystems/MeanInformation.jl")
         include("LinearDynamicalSystems/NuisanceBlock.jl")
+        include("LinearDynamicalSystems/ChangepointLDS.jl")
+        @testset "Changepoint LDS" begin
+            test_changepoint_lds_without_a_change_is_the_lds()
+            test_changepoint_em_never_falls()
+            test_changepoint_statistics_give_the_likelihoods_gradient()
+            test_changepoint_recovers_the_change()
+            test_changepoint_recovers_a_diffusion()
+            test_changepoint_options()
+            test_changepoint_does_not_depend_on_the_chunks()
+        end
         include("LinearDynamicalSystems/KernelSLDS.jl")
         @testset "Held-out ELBO and early stopping" begin
             test_holdout_non_breaking()
@@ -868,6 +878,14 @@ using SSDTest
             test_riccati_adjoint_accumulates()
             test_riccati_preallocated()
             test_riccati_errors()
+        end
+
+        include("Utilities/Changepoint.jl")
+        @testset "Changepoint E-step" begin
+            test_changepoint_logprior()
+            test_first_passage_logprior()
+            test_diffusion_mstep()
+            test_changepoint_chunk_is_exact()
         end
     end
 

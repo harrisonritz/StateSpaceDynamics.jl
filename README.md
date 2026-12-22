@@ -108,6 +108,7 @@ Help us maintain a welcoming environment for researchers and developers.
   - [x] Poisson Linear Dynamical Systems (PLDS)
   - [ ] PFLDS
   - [x] Switching Linear Dynamical Systems (SLDS)
+  - [x] Changepoint Linear Dynamical Systems
   - [ ] Recurrent Switching Linear Dynamical Systems (rSLDS)
 - [x] Probabilistic PCA (PPCA)
 

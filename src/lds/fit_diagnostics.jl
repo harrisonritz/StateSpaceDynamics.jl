@@ -15,7 +15,7 @@ function parameter_diagnostics(model; posterior=nothing)
     result = Dict{String,Any}("states" => Any[], "observations" => Any[])
     latent = posterior === nothing ? nothing : _diagnostic_latents(posterior)
     result["latent"] = latent
-    ldss = model isa SLDS ? model.LDSs : (model,)
+    ldss = _diagnostic_ldss(model)
     for (regime, lds) in enumerate(ldss)
         if lds.state_model isa GaussianStateModel && lds.state_model.gauge !== nothing
             g = lds.state_model.gauge
@@ -176,3 +176,7 @@ function _diagnostic_latents(posterior)
         end,
     )
 end
+
+# The LDSs whose parameters a model reports; one per regime for a switching model.
+_diagnostic_ldss(model) = (model,)
+_diagnostic_ldss(model::SLDS) = model.LDSs

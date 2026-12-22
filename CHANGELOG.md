@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **A changepoint LDS**: `changepoint_lds(emission, state_models; hazard, jump)`
+  builds a `ChangepointLDS`, whose trials start in regime 1 and change at most
+  once, to one of the others, where they stay. The emission and the initial state
+  are shared. Its likelihood is exact, at the cost of about `K` Kalman smoothers:
+  `fit!` is EM without draws or a variational bound (its objective never falls and
+  does not depend on the number of threads), and `smooth` returns the posterior of
+  each trial's change. The prior over the change takes inputs `uz` that differ from
+  trial to trial: a logistic hazard per bin (`ChangepointHazard`), or the first
+  passage of a diffusion to a bound, with the inputs setting its drift
+  (`ChangepointDiffusion`: an inverse Gaussian time; with several regimes the
+  diffusions race). `branch` gives the regime that a trial changes to when it is
+  known, and `onset` the bin from which it can change. The state is continuous at
+  the change, or jumps (`ChangepointJump`: `:kick` or `:reset`).
+
 - **A switching LDS with a shared constrained or kernel-prior emission, and
   kernel priors on each regime's dynamics**: `shared_emission_slds(emission,
   state_models; A, πₖ)` builds an `SLDS` whose regimes hold one
