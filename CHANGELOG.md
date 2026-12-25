@@ -40,6 +40,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `loglikelihood` is the exact likelihood at the posterior means, and
     `callback(model, iter)` runs at every scored iterate.
 
+- **Aliases in `tied_params`**: `:observation`, `:dynamics` and `:initial` stand for every
+  parameter of a part of the model, and `:B0` for `:x0`, whose regression on the
+  initial-state inputs it is.
+- Tying `:B` alone across an SLDS's regimes, with a `Q` for each, no longer forms a system
+  of all of `B`'s entries, so it is possible with hundreds of latents and inputs.
+
 - **A switching LDS with a shared constrained or kernel-prior emission, and
   kernel priors on each regime's dynamics**: `shared_emission_slds(emission,
   state_models; A, πₖ)` builds an `SLDS` whose regimes hold one
@@ -371,9 +377,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `MN × IW` pair — `(Ψ + S + WmΛWmᵀ)/(ν + N + q + d + 1)`, or `(S + WmΛWmᵀ)/(N + q)`
   without an IW half — instead of a covariance-weighted ridge. The inverse-LQR
   terminal-conditioned M-step's `P0` gradient carries the same term. A partial
-  tie of a regression across `SLDS` states now prices the shared columns once (on
-  the first state, as the regression already did) in the covariance updates and
-  the ELBO, instead of once per state. Fits with an `AB_prior`, `CD_prior` (on a
+  tie of a regression across `SLDS` states that share the covariance now prices the
+  shared columns once in the covariance updates and the ELBO, as the regression
+  already did, instead of once per state. Fits with an `AB_prior`, `CD_prior` (on a
   Gaussian emission) or `x0_prior` and a fitted covariance change by `O(q/N)`.
 - **Every EM driver returns a scored iterate.** The last trace entry is now
   always the ELBO of the returned parameters: a fit stops right after scoring, on
@@ -460,6 +466,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0.24–0.43 s with global parameters.
 
 ### Fixed
+- **The prior of a regression that is shared while its covariance is not.** With a
+  matrix-normal prior on `[A b B]` or `[C d D]`, shared by the regimes of an SLDS
+  (`tied_params`) or by the groups of `depends_on`, and a `Q` or `R` for each, the update of
+  the regression counted the prior once, at the first unit's covariance. The objective
+  and the updates of the covariances count it once per covariance. So the M-step missed the
+  maximum, the fit depended on the order of the regimes or groups, and the objective could
+  fall. The update now counts it as they do. When they share a part of the regression
+  (`tied_params=:A` in an SLDS, `depends_on=(A=…, Q=…)` in an LDS, whose groups then share
+  `b` and `B`), the objective and all updates counted the prior on that part once, under
+  the first regime's or group's covariance, so this fit depended on their order too. They
+  now count it once per covariance as well, and the prior's `Λ` may couple the shared
+  columns to the others when each regime or group has a covariance of its own. Such fits
+  change; every other fit is the same.
+- **A prior that cannot be split is refused also when the regression is not fitted.** When a
+  part of `[A b B]` or `[C d D]` is shared and its covariance too, a `Λ` that couples the
+  shared columns to the others threw only in the update of the regression. With
+  `fit_bool` false for it, the objective and the update of the covariance dropped the
+  coupling for all but the first regime or group, and so depended on their order. `fit!`,
+  `elbo` and `smooth` now throw.
 - The switching smoother's gradient now includes `−Δ_A x_t`, the slope of the
   transition precision's excess under an uncertain `A`, which its log-density
   and Hessian already carried (reachable only through the shared-emission

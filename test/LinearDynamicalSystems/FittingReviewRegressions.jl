@@ -367,10 +367,10 @@ function test_r2_null_model_mniw_map()
 end
 
 """
-A partial tie fits the shared columns once, under the first regime's prior, and
-counts that prior once in the covariance update and the ELBO as well, so the EM
-trace with priors stays monotone and a whole-matrix prior is not counted per
-regime.
+The prior on the columns that a partial tie shares counts once per residual
+covariance: once when the regimes share the covariance too, and in every regime when
+each has its own, which scales the prior. The covariance update and the ELBO count
+it as the regression does.
 """
 function test_r2_partial_tie_prior_counted_once()
     ab = StateSpaceDynamics._owned_prior_cols([1, 2], 4, 3, 3)
@@ -378,6 +378,8 @@ function test_r2_partial_tie_prior_counted_once()
     @test ab[2] == [3, 4] && ab[3] == [3, 4]
     @test StateSpaceDynamics._owned_prior_cols(Int[], 4, 3, 3) === nothing
     @test StateSpaceDynamics._owned_prior_cols(collect(1:4), 4, 3, 3) === nothing
+    @test StateSpaceDynamics._tied_prior_cols([1, 2], 4, true, 3, 3) == ab
+    @test all(isnothing, StateSpaceDynamics._tied_prior_cols([1, 2], 4, false, 3, 3))
 
     rng = StableRNG(17)
     D, P = 2, 3
@@ -400,25 +402,8 @@ function test_r2_partial_tie_prior_counted_once()
         )
         return LinearDynamicalSystem(sm, om)
     end
-    slds = SLDS(; A=[0.9 0.1; 0.1 0.9], πₖ=[0.5, 0.5], LDSs=[regime(1), regime(2)])
-    _, _, y = rand(rng, slds, fill(30, 4))
-    trace = fit!(
-        slds,
-        y;
-        max_iter=6,
-        tied_params=[:A, :C],
-        smoothing_iters=3,
-        num_samples=2,
-        rng=StableRNG(2),
-        progress=false,
-    )
-    @test all(isfinite, trace)
-    @test slds.LDSs[1].state_model.A == slds.LDSs[2].state_model.A
-    @test slds.LDSs[1].obs_model.C == slds.LDSs[2].obs_model.C
-    # The reported prior counts the shared columns once: removing regime 2's
-    # free-block terms and regime 1's whole term leaves nothing.
-    tied = [:A, :C]
-    total = StateSpaceDynamics._slds_prior_logdensity(slds, tied)
+    start = SLDS(; A=[0.9 0.1; 0.1 0.9], πₖ=[0.5, 0.5], LDSs=[regime(1), regime(2)])
+    _, _, y = rand(rng, start, fill(30, 4))
     function mn(lds, which)
         sm, om = lds.state_model, lds.obs_model
         Wab = hcat(sm.A, sm.b, sm.B)
@@ -435,11 +420,27 @@ function test_r2_partial_tie_prior_counted_once()
             lds.state_model.Q, lds.state_model.Q_prior
         )
     end
-    expected =
-        mn(slds.LDSs[1], :all) +
-        mn(slds.LDSs[2], :free) +
-        iw(slds.LDSs[1]) +
-        iw(slds.LDSs[2])
-    @test total ≈ expected rtol = 1e-10
+    # the regression alone tied, and with its covariance
+    for (tied, second) in (([:A, :C], :all), ([:A, :C, :Q, :R], :free))
+        slds = deepcopy(start)
+        trace = fit!(
+            slds,
+            y;
+            max_iter=6,
+            tied_params=tied,
+            smoothing_iters=3,
+            num_samples=2,
+            rng=StableRNG(2),
+            progress=false,
+        )
+        @test all(isfinite, trace)
+        one_, two = slds.LDSs
+        @test one_.state_model.A == two.state_model.A
+        @test one_.obs_model.C == two.obs_model.C
+        total = StateSpaceDynamics._slds_prior_logdensity(slds, tied)
+        expected = mn(one_, :all) + mn(two, second) + iw(one_)
+        :Q in tied || (expected += iw(two))
+        @test total ≈ expected rtol = 1e-10
+    end
     return nothing
 end

@@ -306,11 +306,19 @@ end
 """
     _all_param_names(obs_model) -> Tuple{Vararg{Symbol}}
 
-Every parameter name `depends_on` accepts for a single observation model. Used
-only to build the composite's error message, where each is shown suffixed.
+Every parameter name `depends_on` accepts for an observation model, a composite's
+suffixed with their members: what the alias `:observation` of `tied_params` stands
+for, and the names in a composite's error message.
 """
 _all_param_names(::GaussianObservationModel) = (:C, :d, :D, :R)
 _all_param_names(::PoissonObservationModel) = (:C, :d, :D)
+function _all_param_names(c::CompositeObservationModel)
+    models = _models(c)
+    return Tuple(
+        _suffixed(name, key) for key in keys(models) for
+        name in _all_param_names(models[key])
+    )
+end
 
 #=
 `group_seeds` is stored on the member that owns the parameters, so seeding goes
@@ -387,8 +395,27 @@ it imply a choice it does not actually control.
 =#
 const _ALWAYS_TIED = (:x0, :P0)
 
+#=
+The names of a whole sub-model, for `tied_params`: `:observation` is every parameter
+of the emission (of every member of a composite one), `:dynamics` every parameter of the
+transitions, and `:initial` the initial state. `:B0` is the initial state's regression on
+its inputs, which is fitted in the place of `x0`, and so is tied by that name.
+=#
+const _TIED_ALIASES = (:observation, :initial, :dynamics, :B0)
+
+function _expand_tied_name(sm::AbstractStateModel, om::AbstractObservationModel, name)
+    name === :observation && return _all_param_names(om)
+    name === :initial && return (:x0, :P0)
+    name === :dynamics && return _dynamics_param_names(sm)
+    name === :B0 && return (:x0,)
+    return (name,)
+end
+
+_dynamics_param_names(::AbstractStateModel) = (:A, :b, :B, :Q)
+_dynamics_param_names(::LQRStateModel) = (:structure, :noise)
+
 """
-    _resolve_tied_params(sm, om, tied_params) -> Vector{Symbol}
+    _resolve_tied_params(sm, om, tied_params; always=_ALWAYS_TIED) -> Vector{Symbol}
 
 Canonicalize the `tied_params` keyword into a deduplicated list of literal
 parameter names. Accepts `nothing`, a single `Symbol`, or an iterable of them,
@@ -396,16 +423,23 @@ and checks each against whichever sub-model owns it.
 
 Names mean themselves: `:A` is `A`, not `[A b B]`. Naming part of a jointly
 fitted regression is a *partial tie*, which the M-step either solves or rejects
-(`_validate_tied_params`) — it never silently widens to the whole group.
+(`_validate_tied_params`) — it never silently widens to the whole group. The
+aliases `:observation`, `:initial` and `:dynamics` stand for every parameter of
+their part of the model, and `:B0` for `:x0` (`_TIED_ALIASES`).
 
-`:x0` / `:P0` are accepted and dropped: an SLDS ties its initial state across
-regimes unconditionally (see `_ALWAYS_TIED`).
+`always` names the parameters that the model shares in any case. They are accepted
+and dropped: an SLDS ties its initial state across regimes unconditionally (see
+`_ALWAYS_TIED`). A model that shares nothing unasked passes `()`.
 """
 function _resolve_tied_params(
-    sm::AbstractStateModel, om::AbstractObservationModel, tied_params
+    sm::AbstractStateModel, om::AbstractObservationModel, tied_params; always=_ALWAYS_TIED
 )
     tied_params === nothing && return Symbol[]
-    names = tied_params isa Symbol ? (tied_params,) : tied_params
+    given = tied_params isa Symbol ? (tied_params,) : tied_params
+    names = Any[]
+    for name in given
+        append!(names, _expand_tied_name(sm, om, name))
+    end
 
     out = Symbol[]
     for name in names
@@ -421,12 +455,13 @@ function _resolve_tied_params(
             throw(
                 ArgumentError(
                     "tied_params: `:$name` is not a parameter of this model; valid " *
-                    "names are $(_valid_param_names(sm)) (dynamics) and " *
-                    "$(_valid_param_names(om)) (emission)",
+                    "names are $(_valid_param_names(sm)) (dynamics), " *
+                    "$(_valid_param_names(om)) (emission) and the aliases " *
+                    "$(_join_names(_TIED_ALIASES))",
                 ),
             )
         end
-        name in _ALWAYS_TIED && continue   # already shared; nothing to request
+        name in always && continue   # already shared; nothing to request
         name in out || push!(out, name)
     end
     return out

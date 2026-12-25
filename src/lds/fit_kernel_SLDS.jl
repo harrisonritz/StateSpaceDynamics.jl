@@ -513,8 +513,14 @@ function _slds_parameter_offsets!(
     ll::AbstractVector{T}, lds::LinearDynamicalSystem, ux::Union{Nothing,AbstractMatrix}
 ) where {T<:Real}
     _emission_offsets!(ll, lds)
+    lds.state_model isa GaussianStateModel || return ll
+    return _transition_offsets!(ll, _transition_uncertainty(lds)..., ux)
+end
+
+# What the posteriors of `Q` and `B` take from a regime's transitions: the gap `E[log|Q|] −
+# log|Q̃|` (zero without one) and the matrix `W` of `u'W u` (empty without one).
+function _transition_uncertainty(lds::LinearDynamicalSystem{T}) where {T<:Real}
     sm = lds.state_model
-    sm isa GaussianStateModel || return ll
     kq, kb = sm.Q_prior, sm.B_prior
     gap = if kq isa KernelIWPrior && isfinite(kq.posterior_dof)
         _iw_logdet_gap(T(kq.posterior_dof), lds.latent_dim)
@@ -526,7 +532,7 @@ function _slds_parameter_offsets!(
     else
         zeros(T, 0, 0)
     end
-    return _transition_offsets!(ll, gap, W, ux)
+    return gap, W
 end
 
 # The part of `_slds_parameter_offsets!` that `q(R)` adds, at every timestep.
@@ -1113,7 +1119,9 @@ The counts the [`KernelIWPrior`](@ref)s' bound terms price at the posterior's
 and the bins' terms are taken per timestep by the trial terms
 ([`_slds_parameter_offsets!`](@ref)), weighted by the responsibilities, so the
 prior's own term keeps only the prior side: the width of an `AB_prior` for `Q`,
-nothing for `R`. Set after every update that writes the training counts.
+nothing for `R`. Set after every update that writes the training counts, and before a
+bound is scored: the priors may come from the fit of an LDS, whose bound prices the
+transitions and the bins with these counts.
 """
 function _shared_emission_prior_counts!(ldss::AbstractVector)
     for lds in ldss
@@ -1145,40 +1153,67 @@ end
 # The gauge
 # ----------------------------------------------------------------------------
 
-#= `_gauge_prior_shift` for every regime: each regime's `Q` and `[A b B]`
-priors, and the shared initial state's priors once (regime 1's). =#
-function _slds_gauge_prior_shift(ldss, logdetT)
+#= Which regimes hold one version of each group of the state's parameters: a slot vector
+over the `K` regimes for `x0` (with `B0`), `P0`, `[A b B]` and `Q`, in the order of
+`fit_bool`. This is the default of the functions below, whose regimes share the initial
+state and nothing else. =#
+function _shared_initial_slots(K::Int)
+    return [ones(Int, K), ones(Int, K), collect(1:K), collect(1:K)]
+end
+
+#= `_gauge_prior_shift` for every regime: the priors of each version of the regimes'
+parameters once. `slots` says which regimes hold the same version of a group
+(`_shared_initial_slots`); `ab_cols` which columns of its `[A b B]` a regime's prior
+prices (`_tied_prior_cols`; `nothing`: all). =#
+function _slds_gauge_prior_shift(
+    ldss, logdetT; slots=_shared_initial_slots(length(ldss)), ab_cols=nothing
+)
     R = eltype(ldss[1].state_model.A)
     k = ldss[1].latent_dim
     weight = zero(R)
-    for lds in ldss
-        p = lds.state_model.Q_prior
+    for u in _slot_representatives(slots[_G_Q])
+        p = ldss[u].state_model.Q_prior
         p isa IWPrior && (weight += p.ν + k + 1)
     end
-    sm1 = ldss[1].state_model
-    sm1.P0_prior === nothing || (weight += sm1.P0_prior.ν + k + 1)
-    for lds in ldss
-        p = lds.state_model.AB_prior
+    for u in _slot_representatives(slots[_G_P0])
+        p = ldss[u].state_model.P0_prior
+        p === nothing || (weight += p.ν + k + 1)
+    end
+    for u in _pair_slot_representatives(slots[_G_AB], slots[_G_Q])
+        p = ldss[u].state_model.AB_prior
+        p === nothing && continue
+        cols = _unit_prior_cols(ab_cols, u)
+        weight += cols === nothing ? size(p.M₀, 2) : length(cols)
+    end
+    for u in _pair_slot_representatives(slots[_G_X0], slots[_G_P0])
+        p = ldss[u].state_model.x0_prior
         p === nothing || (weight += size(p.M₀, 2))
     end
-    sm1.x0_prior === nothing || (weight += size(sm1.x0_prior.M₀, 2))
     return weight * logdetT
 end
 
 """
-    _apply_shared_emission_gauge!(ldss, T)
+    _apply_shared_emission_gauge!(ldss, T; slots, ab_cols=nothing)
 
 [`_apply_latent_gauge!`](@ref) for every regime of a model at once: the latents `T x` in
 every regime's dynamics, their priors and posteriors and the shared initial
 state, and the shared emission once. The regimes then hold one
 [`AffineGauge`](@ref) record, whose prior offset is counted once.
+
+`slots` and `ab_cols` say which regimes hold the same version of a parameter
+(`_slds_gauge_prior_shift`; by default they share only the initial state). Regimes with
+one version of the dynamics hold the same kernel prior objects, each of which is
+transformed once.
 """
 function _apply_shared_emission_gauge!(slds::SLDS, T::AbstractMatrix)
     return _apply_shared_emission_gauge!(slds.LDSs, T)
 end
 
 function _apply_shared_emission_gauge!(
-    ldss::AbstractVector, T::AbstractMatrix{R}
+    ldss::AbstractVector,
+    T::AbstractMatrix{R};
+    slots=_shared_initial_slots(length(ldss)),
+    ab_cols=nothing,
 ) where {R<:Real}
     om = ldss[1].obs_model
     sms = [lds.state_model for lds in ldss]
@@ -1186,7 +1221,7 @@ function _apply_shared_emission_gauge!(
     Ti = inv(T)
     shells = [_gauge_shell(lds, lds.state_model) for lds in ldss]
     plan = _gauge_prior_plan(shells, T, zeros(R, k))
-    shift = _slds_gauge_prior_shift(ldss, logabsdet(T)[1])
+    shift = _slds_gauge_prior_shift(ldss, logabsdet(T)[1]; slots, ab_cols)
     gauge = if sms[1].gauge === nothing
         AffineGauge{R}(; map=Matrix{R}(I, k, k), offset=zeros(R, k))
     else
@@ -1205,8 +1240,8 @@ function _apply_shared_emission_gauge!(
     gauge.map = T * gauge.map
     gauge.offset = T * gauge.offset
     _gauge_emission!(om, Ti)
-    for sm in sms
-        _gauge_projected_priors!(sm, om, T, Ti)
+    for u in _slot_representatives(slots[_G_AB])
+        _gauge_projected_priors!(sms[u], om, T, Ti)
     end
     return nothing
 end
@@ -1290,19 +1325,38 @@ function _shared_emission_mstep!(
     held::AbstractVector{Bool}=falses(length(ldss)),
     share::Union{Nothing,AbstractVector{T}}=nothing,
 ) where {T<:Real}
+    _shared_initial_mstep!(ldss, suf_all, sws)
+    _regime_dynamics_mstep!(ldss, sufs, sws; held, share)
+    _structured_emission_mstep!(ldss[1], suf_all, [lds.state_model for lds in ldss], sws)
+    _shared_emission_prior_counts!(ldss)
+    return nothing
+end
+
+# Step 1 of `_shared_emission_mstep!`: the initial state that the regimes `ldss` share.
+function _shared_initial_mstep!(
+    ldss::AbstractVector, suf_all::SufficientStatistics{T}, sws::SmoothWorkspace{T}
+) where {T<:Real}
     lds1 = ldss[1]
-    om = lds1.obs_model
-    K = length(ldss)
-    # 1. The shared initial state.
     update_initial_state_mean!(lds1, suf_all)
     update_initial_state_covariance!(lds1, suf_all, sws)
-    for k in 2:K
+    for k in 2:length(ldss)
         sm, sm1 = ldss[k].state_model, lds1.state_model
         lds1.fit_bool[1] && copyto!(sm.x0, sm1.x0)
         lds1.fit_bool[1] && copyto!(sm.B0, sm1.B0)
         lds1.fit_bool[2] && copyto!(sm.P0, sm1.P0)
     end
-    # 2. The dynamics, per regime, with the shared hyperparameters pooled.
+    return nothing
+end
+
+# Step 2: the dynamics of each regime, with the hyperparameters that regimes share pooled.
+function _regime_dynamics_mstep!(
+    ldss::AbstractVector,
+    sufs::AbstractVector,
+    sws::SmoothWorkspace{T};
+    held::AbstractVector{Bool}=falses(length(ldss)),
+    share::Union{Nothing,AbstractVector{T}}=nothing,
+) where {T<:Real}
+    K = length(ldss)
     for k in 1:K
         held[k] || update_A_b!(ldss[k], sufs[k], sws; hyper=false)
     end
@@ -1330,16 +1384,25 @@ function _shared_emission_mstep!(
         held[k] || update_Q!(ldss[k], sufs[k], sws; hyper=false)
     end
     _slds_q_weights!(ldss; share)
-    # 3. The shared emission.
-    sms = [lds.state_model for lds in ldss]
-    lds1.fit_bool[5] && _update_loading!(lds1, suf_all, sms)
-    update_R!(lds1, suf_all, sws)
+    return nothing
+end
+
+# Step 3: the constrained or kernel-prior emission of `lds`. `sms` are the state models
+# whose kernel priors are seen through its loading.
+function _structured_emission_mstep!(
+    lds::LinearDynamicalSystem,
+    suf::SufficientStatistics{T},
+    sms::AbstractVector,
+    sws::SmoothWorkspace{T},
+) where {T<:Real}
+    om = lds.obs_model
+    lds.fit_bool[5] && _update_loading!(lds, suf, sms)
+    update_R!(lds, suf, sws)
     _refresh_excess!(om)
-    if _has_kernel_prior(om) && lds1.fit_bool[7]
+    if _has_kernel_prior(om) && lds.fit_bool[7]
         om.iteration += 1
         _update_kernel_weights!(om; update_trees=om.iteration % om.tree_every == 0)
     end
-    _shared_emission_prior_counts!(ldss)
     return nothing
 end
 
@@ -1741,17 +1804,28 @@ function _slds_prior_logdensity(
     return _shared_emission_logprior(slds.LDSs) + _slds_chain_prior_logdensity(slds)
 end
 
-# Those terms without the chain's, for the regimes `ldss` of any model that share
-# their emission.
-function _shared_emission_logprior(ldss::AbstractVector)
-    total = sum(
-        _state_prior_logdensity(lds, nothing; initial=(k == 1)) for
-        (k, lds) in enumerate(ldss)
-    )
-    total += _obs_prior_logdensity(ldss[1], nothing)
+#= Those terms without the chain's, for the regimes `ldss` of any model that share
+their emission. By default the regimes share the initial state too, and every regime has
+dynamics of its own. `slots` (`_shared_initial_slots`) says otherwise: each version of a
+parameter that regimes share is counted once, and `ab_cols` are the columns of its
+`[A b B]` that a regime's prior prices (`_tied_prior_cols`). `emissions` are the regimes
+whose emissions are counted. =#
+function _shared_emission_logprior(
+    ldss::AbstractVector; slots=nothing, ab_cols=nothing, emissions=ldss[1:1]
+)
+    total = if slots === nothing
+        sum(
+            _state_prior_logdensity(lds, nothing; initial=(k == 1)) for
+            (k, lds) in enumerate(ldss)
+        )
+    else
+        _regimes_state_logprior(ldss, slots, ab_cols)
+    end
+    total += sum(_obs_prior_logdensity(lds, nothing) for lds in emissions)
     # Shared hyperparameters: each (object, role) once.
     counted = IdDict{Any,Int}()
-    for lds in ldss
+    dynamics = slots === nothing ? ldss : ldss[_slot_representatives(slots[_G_AB])]
+    for lds in dynamics
         sm = lds.state_model
         kq, ka, kb = _q_kernel(sm), _a_kernel(sm), _b_kernel(sm)
         if kq !== nothing
@@ -1779,6 +1853,19 @@ function _shared_emission_logprior(ldss::AbstractVector)
     return total
 end
 
+# The priors of the regimes' state models, each version of a parameter once, and with
+# kernel priors on the dynamics their terms of the bound.
+function _regimes_state_logprior(ldss::AbstractVector, slots, ab_cols)
+    T = eltype(ldss[1].state_model.A)
+    total = _grouped_state_prior_logdensity(ldss, slots, T; ab_cols)
+    for u in _slot_representatives(slots[_G_AB])
+        sm = ldss[u].state_model
+        sm.A_prior === nothing || (total += _mn_bound(sm.A_prior))
+        sm.B_prior === nothing || (total += _input_bound(sm.B_prior))
+    end
+    return total
+end
+
 # ----------------------------------------------------------------------------
 # Scoring
 # ----------------------------------------------------------------------------
@@ -1789,8 +1876,9 @@ end
 Before a bound is scored on data a fit has not seen (`smooth`, `elbo`): a
 shared-emission switching model whose dynamics priors have no posteriors yet
 (a model not fitted) starts them from this data's posteriors, as the LDS's
-`elbo` does (`_start_covariance_priors!(…; fit=false)`). A no-op for every other
-model, and once the priors are started.
+`elbo` does (`_start_covariance_priors!(…; fit=false)`). Priors that are started already
+get the counts of this model's bound (`_shared_emission_prior_counts!`): the regimes may
+be copies of a fitted LDS, whose bound has others. A no-op for every other model.
 """
 _slds_score_start!(::SLDS, args...) = nothing
 
@@ -1802,7 +1890,8 @@ function _slds_score_start!(
     seq_ends,
     pool,
 ) where {T<:Real}
-    _shared_emission_priors_started(slds) && return nothing
+    _shared_emission_priors_started(slds) &&
+        return _shared_emission_prior_counts!(slds.LDSs)
     K = length(slds.LDSs)
     tsteps = data.tsteps
     T_max = maximum(tsteps)

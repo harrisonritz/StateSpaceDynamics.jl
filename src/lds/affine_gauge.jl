@@ -261,7 +261,7 @@ function _gauge_prior_shift(models, grp, logdetT)
             p = models[u].state_model.x0_prior
             p === nothing || (weight += size(p.M₀, 2))
         end
-        owned = _grouped_dyn_prior_cols(models, slots[_G_AB])
+        owned = _grouped_dyn_prior_cols(models, slots[_G_AB], slots[_G_Q])
         for u in _pair_slot_representatives(slots[_G_AB], slots[_G_Q])
             p = models[u].state_model.AB_prior
             p === nothing && continue

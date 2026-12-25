@@ -184,6 +184,7 @@ using SSDTest
                 test_SLDS_gradient_numerical_with_inputs()
                 test_SLDS_hessian_numerical_with_inputs_poisson()
                 test_SLDS_fit_with_inputs_gaussian()
+                test_SLDS_tied_input_weights()
                 test_SLDS_fit_with_inputs_poisson()
                 test_SLDS_poisson_cd_prior_with_inputs()
             end
@@ -368,6 +369,9 @@ using SSDTest
                 test_grouped_poisson_slds_fit()
                 test_grouped_slds_smooth()
                 test_tied_gls_regression()
+                test_tied_gls_blocks()
+                test_tied_regression_prior_counts_once_per_covariance()
+                test_partial_dynamics_dependence_prior_counts_once_per_covariance()
                 test_grouped_pooled_regression_under_grouped_noise()
                 test_grouped_slds_requires_matching_labels()
             end

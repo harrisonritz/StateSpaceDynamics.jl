@@ -3215,6 +3215,20 @@ function test_SLDS_tied_params_canonicalization()
         @test resolve(pom, :C) == [:C]
         @test_throws ArgumentError resolve(pom, :R)
 
+        # The aliases stand for every parameter of a part of the model.
+        @test resolve(gom, :observation) == [:C, :d, :D, :R]
+        @test resolve(pom, :observation) == [:C, :d, :D]
+        @test resolve(gom, :dynamics) == [:A, :b, :B, :Q]
+        @test resolve(gom, [:Q, :dynamics, :C]) == [:Q, :A, :b, :B, :C]
+        @test resolve(gom, [:initial, :B0]) == Symbol[]
+        pair = CompositeObservationModel((; a=gom, b=pom))
+        @test resolve(pair, :observation) == [:C_a, :d_a, :D_a, :R_a, :C_b, :d_b, :D_b]
+
+        # A model that shares nothing unasked keeps the names of the initial state.
+        unasked(tp) = StateSpaceDynamics._resolve_tied_params(sm, gom, tp; always=())
+        @test unasked([:initial, :B0, :R]) == [:x0, :P0, :R]
+        @test unasked(:B0) == [:x0]
+
         @test_throws ArgumentError resolve(gom, :nope)
         @test_throws ArgumentError resolve(gom, ("C",))
     end
@@ -3349,7 +3363,9 @@ notice. A whole tie is fitted onto the first regime and copied out, and the nois
 update after it forms each regime's residual scatter from that regime's own
 regression matrix. That scatter used to be taken before the copy, from the other
 regimes' previous `[C d]` / `[A b]`, so `R` / `Q` depended on which regime came
-first. Checked with the noise tied (the pooled solve) and switching (the GLS one).
+first. Checked with the noise tied (the pooled solve) and switching (the GLS one), for
+regressions tied whole and in part, without priors and with one on each regression, which
+counts once per covariance.
 The start already agrees on the tied groups: the fit gives every regime the first
 one's values before its first E-step, so a start that disagrees is two models.
 """
@@ -3358,8 +3374,13 @@ function test_SLDS_tied_params_order_invariant(; rng=MersenneTwister(0x71F6))
     truth = _distinct_gaussian_slds(K, latent_dim, obs_dim)
     _, _, y = rand(rng, truth, fill(30, 4))
     swap = [2, 1]
-    function fitted(tied, order)
+    function fitted(tied, order, priors)
         start = _distinct_gaussian_slds(K, latent_dim, obs_dim)
+        for lds in start.LDSs
+            priors || break
+            lds.state_model.AB_prior = MNPrior(fill(0.3, 2, 3), Matrix(9.0I, 3, 3))
+            lds.obs_model.CD_prior = MNPrior(fill(-0.4, 3, 3), Matrix(9.0I, 3, 3))
+        end
         lds1 = start.LDSs[1]
         names = StateSpaceDynamics._resolve_tied_params(
             lds1.state_model, lds1.obs_model, tied
@@ -3373,9 +3394,11 @@ function test_SLDS_tied_params_order_invariant(; rng=MersenneTwister(0x71F6))
         )
         return slds, elbos
     end
-    for tied in ((:C, :d), (:C, :d, :R), (:A, :b), (:A, :b, :Q))
-        a, ea = fitted(tied, 1:K)
-        b, eb = fitted(tied, swap)
+    whole = ((:C, :d), (:C, :d, :R), (:A, :b), (:A, :b, :Q))
+    part = ((:C,), (:C, :R), (:d,), (:A,), (:A, :Q), (:b,))
+    for tied in (whole..., part...), priors in (false, true)
+        a, ea = fitted(tied, 1:K, priors)
+        b, eb = fitted(tied, swap, priors)
         @test eb ≈ ea rtol = 1e-10
         for k in 1:K
             la, lb = a.LDSs[k], b.LDSs[swap[k]]
@@ -3530,34 +3553,56 @@ function test_SLDS_tied_params_partial_prior(; rng=MersenneTwister(0x71F6))
         m = latent_dim + 1     # [A b], these models carry no dynamics input
 
         #=
-        A diagonal `Λ` splits between the shared block and the free ones, so the
-        partial tie is available and still maximizes the MAP objective.
+        Every regime has a `Q` of its own, and so the whole prior under it: the partial
+        tie maximizes the MAP objective, whether or not `Λ` couples the shared columns to
+        the free ones.
         =#
-        ridge = _distinct_gaussian_slds(K, latent_dim, obs_dim)
-        for lds in ridge.LDSs
-            lds.state_model.AB_prior = MNPrior(zeros(latent_dim, m), Matrix(2.0 * I(m)))
-        end
-        elbos = fit!(
-            ridge, y; max_iter=6, progress=false, tied_params=:A, rng=MersenneTwister(3)
-        )
-        slack = 1e-8 * max(1.0, maximum(abs, elbos))
-        @test all(>=(-slack), diff(elbos))
-        # `A` alone is shared; `b` and `Q` are still per regime.
-        @test _regimes_agree_on(ridge, :A)
-        @test !_regimes_agree_on(ridge, :b)
-        @test !_regimes_agree_on(ridge, :Q)
-
-        # A `Λ` coupling the tied column block to the free one has no split.
         Λ = Matrix(2.0 * I(m))
         Λ[1, m] = Λ[m, 1] = 0.5
-        coupled = _distinct_gaussian_slds(K, latent_dim, obs_dim)
-        for lds in coupled.LDSs
-            lds.state_model.AB_prior = MNPrior(zeros(latent_dim, m), copy(Λ))
+        function with_prior(Λ)
+            slds = _distinct_gaussian_slds(K, latent_dim, obs_dim)
+            for lds in slds.LDSs
+                lds.state_model.AB_prior = MNPrior(zeros(latent_dim, m), copy(Λ))
+            end
+            return slds
         end
+        for precision in (Matrix(2.0 * I(m)), Λ)
+            slds = with_prior(precision)
+            elbos = fit!(
+                slds, y; max_iter=6, progress=false, tied_params=:A, rng=MersenneTwister(3)
+            )
+            slack = 1e-8 * max(1.0, maximum(abs, elbos))
+            @test all(>=(-slack), diff(elbos))
+            # `A` alone is shared; `b` and `Q` are still per regime.
+            @test _regimes_agree_on(slds, :A)
+            @test !_regimes_agree_on(slds, :b)
+            @test !_regimes_agree_on(slds, :Q)
+        end
+
+        #=
+        With one `Q` the prior on the shared columns counts once, and has to split from
+        that on the free ones. A `Λ` that couples them has no split.
+        =#
+        coupled = with_prior(Λ)
         # `max_iter = 2`: the first M-step follows the second scored iterate.
         @test_throws ArgumentError fit!(
-            coupled, y; max_iter=2, progress=false, tied_params=:A
+            coupled, y; max_iter=2, progress=false, tied_params=(:A, :Q)
         )
+        # Nor when the regression is not fitted: the prior still enters the objective and
+        # the update of the covariance.
+        for (tied, slot) in ((:A, :Q) => 3, (:C, :R) => 5)
+            held = with_prior(Λ)
+            for lds in held.LDSs
+                lds.obs_model.CD_prior = MNPrior(zeros(obs_dim, m), copy(Λ))
+                lds.fit_bool[slot] = false
+            end
+            names = collect(tied)
+            StateSpaceDynamics._broadcast_tied_params!(held, names)
+            @test_throws "couples the tied columns" fit!(
+                held, y; max_iter=2, progress=false, tied_params=tied
+            )
+            @test_throws "couples the tied columns" elbo(held, y; tied_params=tied)
+        end
         # Tying the whole regression needs no split, so it is fine.
         @test fit!(coupled, y; max_iter=2, progress=false, tied_params=(:A, :b)) isa Vector
     end
@@ -3847,6 +3892,48 @@ function test_SLDS_fit_with_inputs_gaussian(; rng=MersenneTwister(0xC0FFEE))
     # The input parameters remain finite through the regression M-step.
     @test all(all(isfinite, l.state_model.B) for l in fit_slds.LDSs)
     @test all(all(isfinite, l.obs_model.D) for l in fit_slds.LDSs)
+end
+
+"""
+The inputs' weights `B` shared by the regimes, beside an `A`, a `b` and a `Q` for each: the
+tie that is solved by blocks (`_tied_gls_blocks`). The fit still maximizes one objective,
+for two regimes (a closed form) and for three (conjugate gradients), and the aliases tie the
+rest as their names do.
+"""
+function test_SLDS_tied_input_weights(; rng=MersenneTwister(0xB0B))
+    D, N, ux_dim = 2, 4, 3
+    for K in (2, 3), priors in (false, true)
+        function models(seed)
+            return map(1:K) do k
+                lds = _make_gaussian_input_lds(D, N, ux_dim, 1; seed=seed + k)
+                priors || return lds
+                lds.state_model.AB_prior = MNPrior(
+                    zeros(D, D + 1 + ux_dim), Matrix(3.0I, 6, 6)
+                )
+                return lds
+            end
+        end
+        switching(ldss) = SLDS(; A=_rowstochastic(K), πₖ=_probvec(K), LDSs=ldss)
+        ux, uy = [randn(rng, ux_dim, 40) for _ in 1:8], [randn(rng, 1, 40) for _ in 1:8]
+        _, _, y = rand(rng, switching(models(0)), fill(40, 8); ux, uy)
+        function fitted(tied)
+            slds = switching(models(100))
+            fit = (; max_iter=10, smoothing_iters=4, progress=false, rng=MersenneTwister(7))
+            return slds, fit!(slds, y; ux, uy, tied_params=tied, fit...)
+        end
+        slds, elbos = fitted([:observation, :B])
+        slack = 1e-8 * maximum(abs, elbos)
+        @test all(>=(-slack), diff(elbos))
+        first_, last_ = slds.LDSs[1], slds.LDSs[K]
+        @test first_.state_model.B == last_.state_model.B
+        @test first_.state_model.A != last_.state_model.A
+        @test first_.state_model.Q != last_.state_model.Q
+        @test first_.obs_model.C == last_.obs_model.C &&
+            first_.obs_model.R == last_.obs_model.R
+        _, by_name = fitted([:C, :d, :D, :R, :B])
+        @test elbos == by_name
+    end
+    return nothing
 end
 
 function test_SLDS_fit_with_inputs_poisson(; rng=MersenneTwister(0xC0FFEE))

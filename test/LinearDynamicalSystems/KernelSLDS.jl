@@ -174,6 +174,12 @@ ks_rel(a, b) = maximum(abs, a - b) / max(maximum(abs, b), 1e-12)
             @test length(trace) == length(trace_lds) == 5
             @test maximum(abs, collect(trace) - collect(trace_lds)) <=
                 1e-7 * abs(trace_lds[end])
+            # a model built from the fitted LDS has its bound, before any fit of its own
+            copied = shared_emission_slds(
+                deepcopy(lds.obs_model), [deepcopy(lds.state_model)]; A=ones(1, 1), πₖ=[1.0]
+            )
+            @test elbo(copied, y; ux=u, uy=v, ux0=u0) ≈ elbo(lds, y; ux=u, uy=v, ux0=u0) rtol =
+                1e-7
             sm, om = slds.LDSs[1].state_model, slds.LDSs[1].obs_model
             @test ks_rel(om.C, lds.obs_model.C) < 1e-8
             @test ks_rel(om.R, lds.obs_model.R) < 1e-8

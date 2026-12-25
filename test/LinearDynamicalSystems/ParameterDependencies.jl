@@ -787,6 +787,336 @@ function test_tied_gls_regression()
     return nothing
 end
 
+"""
+`_tied_gls_blocks` is the same regression without its `(p·m)`-square system: in closed form
+for two units, by conjugate gradients for more.
+"""
+function test_tied_gls_blocks()
+    @testset "tied GLS regression by blocks" begin
+        rng = StableRNG(4244)
+        m, p = 4, 3
+        dense(Szz, Szy, Σ) = SSD._tied_gls_regression(Szz, Szy, Σ, nothing, Σ[1])
+        for U in (2, 3, 5), priors in (false, true)
+            stats = map(1:U) do u
+                X, L = randn(rng, 20, m) .* u, randn(rng, p, p)
+                prior =
+                    priors ? MNPrior(randn(rng, p, m), Matrix(2.0u * I(m))) : nothing
+                (SSD._add_mn_prior(X'X, randn(rng, m, p), prior)..., L * L' + 0.1u * I)
+            end
+            Szz, Szy, Σ = map(i -> getindex.(stats, i), (1, 2, 3))
+            @test SSD._tied_gls_blocks(Szz, Szy, Σ) ≈ dense(Szz, Szy, Σ) rtol = 1e-8
+
+            # Inputs that one unit never sees: zero rows and columns.
+            for u in 1:(U - 1)
+                Szz[u][:, m] .= 0
+                Szz[u][m, :] .= 0
+                Szy[u][m, :] .= 0
+            end
+            @test SSD._tied_gls_blocks(Szz, Szy, Σ) ≈ dense(Szz, Szy, Σ) rtol = 1e-8
+        end
+
+        # Columns shared beside free ones, with every count of the prior on them, and with
+        # a unit that keeps its free columns.
+        for noise_slots in ([1, 1], [1, 2], [1, 1, 1], [1, 2, 1], [1, 2, 3]),
+            keep in (false, true)
+
+            U = length(noise_slots)
+            Szz = [(X = randn(rng, 20, m + 2); X'X) for _ in 1:U]
+            Szy = [randn(rng, m + 2, p) for _ in 1:U]
+            Σ = [(L = randn(rng, p, p); L * L' + 0.3u * I) for u in 1:U][noise_slots]
+            priors = [
+                MNPrior(randn(rng, p, m + 2), Matrix((1.0 + u) * I(m + 2))) for u in 1:U
+            ]
+            held = Any[u == 2 && keep ? randn(rng, p, m + 2) : nothing for u in 1:U]
+            function fits(blocks)
+                return SSD._partial_tied_regression(
+                    Szz, Szy, Σ, priors, 3:(m + 2), "test"; noise_slots, held, blocks
+                )
+            end
+            a, b = fits(true), fits(false)
+            @test all(isapprox.(a, b; rtol=1e-8))
+            @test all(W -> W[:, 3:end] == a[1][:, 3:end], a)
+            keep && @test a[2][:, 1:2] == held[2][:, 1:2]
+        end
+
+        # Inputs nearly alike, and covariances and Gram matrices of very different size:
+        # the equation still holds to rounding.
+        for U in (2, 4)
+            Szz = map(1:U) do u
+                X = randn(rng, 30, m)
+                X[:, 2] .= X[:, 1] .+ 1e-4 .* X[:, 2]
+                10.0^(2u) .* (X'X)
+            end
+            Szy = [S * randn(rng, m, p) for S in Szz]
+            Σ = [Matrix(Diagonal(10.0 .^ (randn(rng, p) .- u))) for u in 1:U]
+            W = SSD._tied_gls_blocks(Szz, Szy, Σ)
+            parts = [inv(Σ[u]) * (Szy[u]' - W * Szz[u]) for u in 1:U]
+            scale = sum(norm(inv(Σ[u]) * Szy[u]') for u in 1:U)
+            @test norm(sum(parts)) < 1e-7 * scale
+        end
+
+        # An input that no unit sees gets a coefficient of zero, not a failure.
+        Szz = [(X = randn(rng, 9, m) .* [1 1 1 0]; X'X) for _ in 1:3]
+        Szy = [randn(rng, m, p) .* [1, 1, 1, 0] for _ in 1:3]
+        Σ = [Matrix(0.1u * I(p)) for u in 1:3]
+        @test all(iszero, SSD._tied_gls_blocks(Szz, Szy, Σ)[:, 4])
+        @test_logs (:warn, r"did not reach its tolerance") SSD._tied_gls_blocks(
+            Szz, Szy, Σ; max_iter=1
+        )
+    end
+    return nothing
+end
+
+"""
+A regression that units share while their covariances differ has its prior once per
+covariance, because the covariance scales the prior: in the log prior, in the updates of
+the covariances, and so in the update of the regression, which must be the maximum of the
+expected log posterior and cannot depend on the order of the units. Checked for a tie across
+an SLDS's regimes and for `depends_on`, whose units may also share some of the covariances.
+"""
+function test_tied_regression_prior_counts_once_per_covariance()
+    rng = StableRNG(4245)
+    D, p, U = 2, 3, 3
+    spd(n) = (L = randn(rng, n, n); Matrix(Symmetric(L * L' + 0.3I)))
+    ab_prior = MNPrior(randn(rng, D, D + 2), spd(D + 2) .* 5)
+    cd_prior = MNPrior(randn(rng, p, D + 2), spd(D + 2) .* 5)
+    function units(noise)
+        Qs, Rs = [spd(D) for _ in 1:U], [spd(p) for _ in 1:U]
+        A, C, B, V = randn(rng, D, D), randn(rng, p, D), randn(rng, D, 1), randn(rng, p, 1)
+        ldss = map(noise) do u
+            sm = GaussianStateModel(;
+                A=copy(A),
+                Q=copy(Qs[u]),
+                b=zeros(D),
+                B=copy(B),
+                x0=zeros(D),
+                P0=spd(D),
+                AB_prior=ab_prior,
+            )
+            om = GaussianObservationModel(;
+                C=copy(C), R=copy(Rs[u]), d=zeros(p), D=copy(V), CD_prior=cd_prior
+            )
+            LinearDynamicalSystem(sm, om)
+        end
+        sufs = map(ldss) do lds
+            suf = SSD._initialize_td_sufficient_statistics(Float64, lds, [30])
+            X, Y = randn(rng, 30, D + 2), randn(rng, 30, D)
+            Z, V = randn(rng, 30, D + 2), randn(rng, 30, p)
+            suf.dyn_n, suf.obs_n = 30, 30
+            suf.dyn_xx[], suf.obs_xx[] = SSD.pd_gram(X'X), SSD.pd_gram(Z'Z)
+            suf.dyn_xy .= X'Y
+            suf.obs_xy .= Z'V
+            suf
+        end
+        return ldss, sufs
+    end
+    fits(M, S, xx, xy) = tr(S \ (M * xy)) - tr(S \ (M * xx * M')) / 2
+    # the slots of (x0, P0, [A b B], Q, [C d D], R): one regression for all units
+    for noise in ([1, 2, 3], [1, 2, 1], [2, 2, 1])
+        ldss, sufs = units(noise)
+        slots = [[1, 1, 1], [1, 1, 1], [1, 1, 1], noise, [1, 1, 1], noise]
+        function regressions(ldss)
+            return (
+                SSD._pack_dyn_W!(zeros(D, D + 2), ldss[1]),
+                SSD._pack_obs_V!(zeros(p, D + 2), ldss[1]),
+            )
+        end
+        function objective(W, V)
+            these = deepcopy(ldss)
+            foreach(these) do lds
+                SSD._unpack_dyn_W!(lds, W)
+                SSD._unpack_obs_V!(lds, V)
+            end
+            data = sum(1:U) do u
+                (; Q), (; R) = these[u].state_model, these[u].obs_model
+                fits(W, Q, sufs[u].dyn_xx[].mat, sufs[u].dyn_xy) +
+                fits(V, R, sufs[u].obs_xx[].mat, sufs[u].obs_xy)
+            end
+            return data +
+                   SSD._grouped_state_prior_logdensity(these, slots, Float64) +
+                   SSD._grouped_obs_prior_logdensity(these[1], these, slots, Float64)
+        end
+        function scratch(ldss)
+            return (
+                SSD.SmoothWorkspace(Float64, D, p, 2; ux_dim=1, uy_dim=1),
+                SSD.GroupedSufBuffers(Float64, ldss[1], [30]),
+            )
+        end
+        sws, bufs = scratch(ldss)
+        SSD._grouped_update_A_b!(ldss, sufs, slots[3], slots[4], sws, bufs)
+        SSD._grouped_update_C_d!(ldss, sufs, slots[5], slots[6], sws, bufs)
+        W, V = regressions(ldss)
+        for (M, value) in ((W, M -> objective(M, V)), (V, M -> objective(W, M)))
+            for i in eachindex(M)
+                step_ = zeros(size(M))
+                step_[i] = 1e-4
+                slope = (value(M .+ step_) - value(M .- step_)) / 2e-4
+                @test abs(slope) < 1e-6
+            end
+        end
+        allunique(noise) || continue
+        # An SLDS with the same tie takes the same step, in any order of its regimes.
+        for order in ([1, 2, 3], [3, 1, 2])
+            regimes, theirs = deepcopy(ldss[order]), sufs[order]
+            foreach(lds -> (lds.state_model.A .= 0; lds.obs_model.C .= 0), regimes)
+            sws, bufs = scratch(regimes)
+            for block in (SSD._DynBlock(), SSD._ObsBlock())
+                SSD._slds_update_regression!(
+                    block, regimes, theirs, 1:(D + 2), 1:3, sws, bufs, U
+                )
+            end
+            @test all(isapprox.(regressions(regimes), (W, V); rtol=1e-9))
+        end
+    end
+
+    # The whole fit of a model with `depends_on`: the objective rises to a stationary point.
+    truth, labels = pd_two_session_truth(; ntrials_per_session=4)
+    _, y = rand(rng, truth, fill(20, length(labels)))
+    function fitted(labels, y; max_iter)
+        sm, om = pd_state_model(), pd_obs_model()
+        sm.AB_prior = MNPrior(fill(0.3, 2, 3), Matrix(20.0I, 3, 3))
+        om.CD_prior = MNPrior(fill(-0.4, 2, 3), Matrix(20.0I, 3, 3))
+        sm.depends_on, om.depends_on = (Q=labels,), (R=labels,)
+        lds = pd_lds(sm, om)
+        return lds, fit!(lds, y; max_iter, tol=0.0, progress=false)
+    end
+    lds, trace = fitted(labels, y; max_iter=40)
+    @test pd_is_monotone(trace)
+    # the trials of the other session first
+    other, theirs = fitted(reverse(labels), reverse(y); max_iter=40)
+    @test theirs ≈ trace rtol = 1e-9
+    @test other.state_model.A ≈ lds.state_model.A rtol = 1e-7
+    @test other.obs_model.C ≈ lds.obs_model.C rtol = 1e-7
+    return nothing
+end
+
+"""
+The same count when the groups of `depends_on` share a part of `[A b B]`: the prior on that
+part once per `Q`, under every `Q`. So the update is the maximum of the expected log
+posterior, and the fit does not depend on the order of the trials. Groups of the dynamics
+may share some of the `Q`s; their prior must then split between the shared columns and the
+others, also when the regression is not fitted.
+"""
+function test_partial_dynamics_dependence_prior_counts_once_per_covariance()
+    rng = StableRNG(4246)
+    D, p, m, N = 2, 3, 2, 24
+    width = D + 1 + m
+    group = [fill(:a, 6); fill(:b, 8); fill(:c, 10)]
+    pooled = [g === :c ? :y : :x for g in group]
+    ux = [randn(rng, m, 15) for _ in 1:N]
+    y = map(1:N) do n
+        a, q = (a=(0.9, 0.2), b=(0.3, 1.3), c=(-0.4, 0.6))[group[n]]
+        x = zeros(D, 15)
+        for t in 2:15
+            x[:, t] =
+                a .* x[:, t - 1] .+ 0.4 .* ux[n][:, t - 1] .+ 0.3 .+ q .* randn(rng, D)
+        end
+        [1 0; 0 1; 1 1] * x .+ 0.5 .* randn(rng, p, 15)
+    end
+    M₀, B, C = 0.4 .* randn(rng, D, width), randn(rng, D, m), randn(rng, p, D)
+    coupled = Matrix(9.0I, width, width) .+ 2.0
+    function model(names, labels, Λ; fitted=true)
+        sm = GaussianStateModel(;
+            A=[0.7 0.1; 0.0 0.5],
+            Q=Matrix(0.4I, D, D),
+            b=zeros(D),
+            B=copy(B),
+            x0=zeros(D),
+            P0=Matrix(1.0I, D, D),
+            AB_prior=MNPrior(M₀, Λ),
+        )
+        sm.depends_on = NamedTuple{names}(labels)
+        om = GaussianObservationModel(; C=copy(C), R=Matrix(0.4I, p, p), d=zeros(p))
+        return LinearDynamicalSystem(
+            sm, om; fit_bool=[true, true, fitted, true, true, true]
+        )
+    end
+    function fitted(names, labels, order, Λ)
+        lds = model(names, map(l -> l[order], labels), Λ)
+        trace = fit!(lds, y[order]; ux=ux[order], max_iter=30, tol=0.0, progress=false)
+        return lds.state_model, trace
+    end
+    diagonal = Matrix(9.0I, width, width)
+    cases = (
+        ((:A, :Q), (group, group), diagonal),
+        ((:A, :Q), (group, group), coupled),        # a `Q` for each: no split is needed
+        ((:A, :b, :Q), (group, group, group), diagonal),
+        ((:A, :Q), (group, pooled), diagonal),      # two of three groups share their `Q`
+        ((:A,), (group,), diagonal),
+    )
+    for (names, labels, Λ) in cases
+        sm, trace = fitted(names, labels, 1:N, Λ)
+        @test pd_is_monotone(trace)
+        for order in (N:-1:1, [7:14; 15:N; 1:6])
+            other, theirs = fitted(names, labels, order, Λ)
+            @test theirs ≈ trace rtol = 1e-9
+            for g in (:a, :b, :c)
+                @test group_parameter(other, :A, g) ≈ group_parameter(sm, :A, g) rtol = 1e-6
+            end
+            @test other.B ≈ sm.B rtol = 1e-6
+        end
+    end
+
+    # One M-step: no change of any coefficient, shared or not, raises the objective.
+    spd(n) = (L = randn(rng, n, n); Matrix(Symmetric(L * L' + 0.3I)))
+    for (noise, Λ) in (([1, 2, 3], coupled), ([1, 2, 1], diagonal), ([2, 1, 1], diagonal))
+        Qs, b, B = [spd(D) for _ in 1:3], randn(rng, D), randn(rng, D, m)
+        ldss = map(noise) do q
+            sm = GaussianStateModel(;
+                A=randn(rng, D, D),
+                Q=Qs[q],
+                b,                                  # one array each, as the groups hold it
+                B,
+                x0=zeros(D),
+                P0=spd(D),
+                AB_prior=MNPrior(M₀, Λ),
+            )
+            om = GaussianObservationModel(; C=copy(C), R=Matrix(1.0I, p, p), d=zeros(p))
+            LinearDynamicalSystem(sm, om)
+        end
+        sufs = map(ldss) do lds
+            suf = SSD._initialize_td_sufficient_statistics(Float64, lds, [30])
+            X, Y = randn(rng, 30, width), randn(rng, 30, D)
+            suf.dyn_n = 30
+            suf.dyn_xx[] = SSD.pd_gram(X'X)
+            suf.dyn_xy .= X'Y
+            suf
+        end
+        slots = [[1, 1, 1], [1, 1, 1], [1, 2, 3], noise, [1, 1, 1], [1, 1, 1]]
+        sws = SSD.SmoothWorkspace(Float64, D, p, 2; ux_dim=m, uy_dim=0)
+        bufs = SSD.GroupedSufBuffers(Float64, ldss[1], [30])
+        SSD._grouped_update_A_b!(ldss, sufs, slots[3], slots[4], sws, bufs)
+        function objective()
+            data = sum(zip(ldss, sufs)) do (lds, suf)
+                W, Q = SSD._pack_dyn_W!(zeros(D, width), lds), lds.state_model.Q
+                xx, xy = suf.dyn_xx[].mat, suf.dyn_xy
+                tr(Q \ (W * xy)) - tr(Q \ (W * xx * W')) / 2
+            end
+            return data + SSD._grouped_state_prior_logdensity(ldss, slots, Float64)
+        end
+        coefficients = (b, B, (lds.state_model.A for lds in ldss)...)
+        for M in coefficients, i in eachindex(M)
+            value = M[i]
+            above, below = map((1e-4, -1e-4)) do step_
+                M[i] = value + step_
+                objective()
+            end
+            M[i] = value
+            @test abs(above - below) / 2e-4 < 1e-6
+        end
+    end
+
+    # A prior that does not split is refused, whether or not the regression is fitted.
+    for fits in (true, false)
+        lds = model((:A,), (group,), coupled; fitted=fits)
+        @test_throws "couples the tied columns" fit!(lds, y; ux, max_iter=2, progress=false)
+        @test_throws "couples the tied columns" elbo(lds, y; ux)
+        split = model((:A,), (group,), diagonal; fitted=fits)
+        @test pd_is_monotone(fit!(split, y; ux, max_iter=5, progress=false))
+    end
+    return nothing
+end
+
 function test_grouped_pooled_regression_under_grouped_noise()
     @testset "grouped regression with grouped noise" begin
         #=

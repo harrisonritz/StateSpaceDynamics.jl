@@ -92,14 +92,15 @@ end
 # Model plumbing
 # ----------------------------------------------------------------------------
 
-# The emission's parameter names, for `tied_params` (only a switching model takes
-# them, whose regimes share these emissions already; see `shared_emission_slds`).
+# The emission's parameter names, for `tied_params` (in a switching model, whose regimes
+# share these emissions already; see `shared_emission_slds`).
 function _param_group(::StructuredGaussianObservationModel, name::Symbol)
     name in (:C, :d, :D) && return :C
     name === :R && return :R
     return nothing
 end
 _valid_param_names(::StructuredGaussianObservationModel) = ":C, :d, :D, :R"
+_all_param_names(::StructuredGaussianObservationModel) = (:C, :d, :D, :R)
 
 function _extract_obs_params(om::StructuredGaussianObservationModel)
     return (C=om.C, R=om.R, d=om.d, D=om.D)

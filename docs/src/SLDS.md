@@ -194,6 +194,10 @@ elbos = fit!(slds, y; ux=ux, uy=uy, max_iter=50, tied_params=(:C, :d, :D, :R))
 elbos = fit!(slds, y; max_iter=50, tied_params=(:A, :b, :B, :Q))
 ```
 
+Two aliases name these whole parts: `:observation` is every parameter of the emission
+(of every member of a composite one), and `:dynamics` every parameter of the transitions.
+They can be combined with single names, as in `tied_params=[:observation, :Q]`.
+
 Tying the emission is the usual setup for neural recordings, where the array does
 not change when the animal's dynamics do; it also divides the emission's parameter
 count — usually the bulk of the model — by `K`.
@@ -202,7 +206,8 @@ A tied parameter is fitted once and copied into every regime, before the first
 E-step as well, so no regime ever infers `q(x)`/`q(z)` through a value the model
 does not have. Combined with `depends_on` the tie is *within* a group: each
 session keeps its own version, shared by every regime. A frozen group
-(`fit_bool`) is left exactly as the caller set it. `:x0` and `:P0` are accepted
+(`fit_bool`) is left exactly as the caller set it. `:x0` and `:P0`, also as `:B0`
+(the regression of `x0` on its inputs) or `:initial`, are accepted
 and ignored — an SLDS ties its initial state across regimes unconditionally.
 
 ### What the tied update costs
@@ -216,6 +221,7 @@ tie decides which estimator runs.
 | the covariance alone — `:Q`, `:R` | per-regime residual scatters, summed | `O(m³)` |
 | the regression alone — `(:C, :d, :D)` without `:R` | generalized least squares | `O((p·m)³)` |
 | **part** of a regression — `:C` without `:d` | the free columns projected out, then the same GLS | `O((p·m′)³)` |
+| the inputs' weights `:B` alone | the same GLS, solved by blocks | `O(p³ + m′³)` |
 
 The first is cheap because the shared term does not depend on `k` and
 ``\sum_k \gamma_t(k) = 1``, so the summed per-regime weighted objectives collapse
@@ -243,10 +249,23 @@ instead of guessing: a Poisson `[C d D]`, which is fitted by LBFGS rather than
 from sufficient statistics, and a partial tie alongside `depends_on`, which
 already splits the regression into one version per group of trials.
 
-A matrix-normal prior on a partially tied regression is split between the shared
-block and the free ones, which is available exactly when its column precision
-``\Lambda`` does not couple the two. A diagonal ``\Lambda`` always qualifies; one
-that does not throws rather than dropping the cross term.
+The last row is a partial tie with a solver of its own, because inputs can be many. With
+two regimes both ``\Sigma_k^{-1}`` can be made diagonal in one basis and both
+``S_{zz,k}`` in another, and the equation above is then one division per entry. With more
+regimes it is solved by conjugate gradients, to a relative residual of ``10^{-10}``, with a
+warning if it does not get there. It needs a `Q` for each regime.
+
+A matrix-normal prior is scaled by the residual covariance. When a regression is tied,
+wholly or in part, and its covariance is not, the prior on the tied columns is therefore
+counted once per covariance, in the objective and in the updates alike, and the fit does not
+depend on the regimes' order.
+
+When the covariance is tied too, the prior on the tied columns counts once. Under a partial
+tie it is then split between the shared block and the free ones, which is available exactly
+when its column precision ``\Lambda`` does not couple the two. A diagonal ``\Lambda`` always
+qualifies; one that does not throws rather than dropping the cross term, also when
+`fit_bool` holds the regression, because the prior still enters the objective and the
+update of the covariance.
 
 ## [A shared constrained or kernel-prior emission](@id slds-shared-emission)
 

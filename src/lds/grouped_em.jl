@@ -724,6 +724,120 @@ function _tied_gls_regression(
     return reshape(Symmetric(lhs) \ vec(rhs), p, m)
 end
 
+#= A matrix-normal prior on one unit's regression, as observations added to its
+statistics: its maximum has the same normal equations as `Λ` more of the regressors'
+moments, and `Λ M₀'` more of their moments with the outcomes. The residual covariance
+that scales the prior is then the unit's own. =#
+_add_mn_prior(Szz::AbstractMatrix, Szy::AbstractMatrix, ::Nothing) = (Szz, Szy)
+function _add_mn_prior(Szz::AbstractMatrix, Szy::AbstractMatrix, prior::MNPrior)
+    return Szz .+ prior.Λ, Szy .+ prior.Λ * transpose(prior.M₀)
+end
+
+"""
+    _tied_gls_blocks(Szz, Szy, Σ; tol=1e-10, max_iter=500) -> W
+
+The regression of [`_tied_gls_regression`](@ref) (without a prior) in `O(p³ + m³)` time
+and `O(p² + m²)` memory: it solves
+
+```math
+Σᵤ Pᵤ (Szyᵤ' − W Szzᵤ) = 0,   Pᵤ = Σᵤ⁻¹
+```
+
+without forming the `(p·m)`-square system, for a regression with thousands of rows and
+columns between them.
+
+With two units it is a closed form. There are matrices `L` and `S` that diagonalise both
+precisions and both Gram matrices, `L'PᵤL = diag(pᵤ)` and `S'SzzᵤS = diag(gᵤ)`, scaled so
+that `p₁ + p₂ = 1` and `g₁ + g₂ = 1`. In those coordinates the equation is one division per
+entry: `Z[i, j] = (L'(Σᵤ PᵤSzyᵤ')S)[i, j] / Σᵤ pᵤ[i] gᵤ[j]`, and `W = L Z S'`. Only the
+units' summed Gram matrix has to be invertible, so a regressor that one unit never sees
+does no harm.
+
+With more units there is no such pair in general, and conjugate gradients solve it to a
+relative residual of `tol`. The preconditioner is the system's Kronecker product
+approximation: the units' summed Gram matrix, and their precisions averaged by their shares
+of it. It warns when `max_iter` iterations do not get there.
+"""
+function _tied_gls_blocks(
+    Szz::AbstractVector{<:AbstractMatrix{T}},
+    Szy::AbstractVector{<:AbstractMatrix{T}},
+    Σ::AbstractVector{<:AbstractMatrix{T}};
+    tol::Real=1e-10,
+    max_iter::Int=500,
+) where {T<:Real}
+    U = length(Szz)
+    P = [_symmetric_inverse(Matrix{T}(S)) for S in Σ]
+    rhs = sum(P[u] * transpose(Szy[u]) for u in 1:U)
+    #= A regressor that no unit sees makes the sum singular. Its ridge (`pd_gram`), which
+    then pins that coefficient near zero, has to be part of the equation as well. =#
+    total = Matrix(Symmetric(sum(Szz)))
+    gram = pd_gram(copy(total); name="tied Gram", warn_on_ridge=false)
+    ridge = (gram.mat[1, 1] - total[1, 1]) / U
+    G = [Matrix(Symmetric(S + ridge * I)) for S in Szz]
+
+    if U == 2
+        L, p = _simultaneous_diagonals(P[1], P[2], cholesky(Symmetric(P[1] + P[2])))
+        S, g = _simultaneous_diagonals(G[1], G[2], gram.chol)
+        scale = p[1] .* g[1]' .+ p[2] .* g[2]'
+        return L * ((L' * rhs * S) ./ scale) * S'
+    end
+
+    share = [dot(inv(gram.chol), S) for S in G] ./ size(total, 1)
+    mean_precision = cholesky(Symmetric(sum(share .* P)))
+    apply(W) = sum(P[u] * W * G[u] for u in 1:U)
+    precondition(R) = (mean_precision \ R) / gram.chol
+    return _conjugate_gradients(apply, precondition, rhs, T(tol), max_iter)
+end
+
+# The matrix `L` with `L'XL` and `L'YL` diagonal and of sum one, and those diagonals, for
+# symmetric positive semidefinite `X` and `Y`. `F` is the Cholesky factor of `X + Y`.
+function _simultaneous_diagonals(X::AbstractMatrix, Y::AbstractMatrix, F::Cholesky)
+    half = F.L \ X
+    whitened = transpose(F.L \ transpose(half))
+    V = eigvecs(Symmetric(Matrix(whitened)))
+    L = F.U \ V
+    diagonal(M) = max.(vec(sum(L .* (M * L); dims=1)), 0)
+    return L, (diagonal(X), diagonal(Y))
+end
+
+#= Conjugate gradients for the symmetric positive definite operator `apply` on matrices,
+from the preconditioner's solution. The recursion's residual drifts from the true one, which
+is therefore computed again when it is small enough, and the iteration continued if the
+true one is not. =#
+function _conjugate_gradients(
+    apply, precondition, rhs::AbstractMatrix{T}, tol::T, max_iter::Int
+) where {T<:Real}
+    W = precondition(rhs)
+    target = tol * norm(rhs)
+    residual, iterations = rhs .- apply(W), 0
+    while norm(residual) > target && iterations < max_iter
+        R = residual
+        Z = precondition(R)
+        direction, rz = Z, dot(R, Z)
+        while iterations < max_iter && norm(R) > target / 2
+            iterations += 1
+            image = apply(direction)
+            step = rz / dot(direction, image)
+            W = W .+ step .* direction
+            R = R .- step .* image
+            Z = precondition(R)
+            rz_new = dot(R, Z)
+            direction = Z .+ (rz_new / rz) .* direction
+            rz = rz_new
+        end
+        residual = rhs .- apply(W)
+    end
+    norm(residual) <= target || @warn(
+        "the regression that several states share did not reach its tolerance in an " *
+            "M-step; the last iterate is used. Shown once.",
+        iterations,
+        relative_residual = norm(residual) / norm(rhs),
+        tolerance = tol,
+        maxlog = 1,
+    )
+    return W
+end
+
 """
     _split_mn_prior(prior, tied, free, context) -> (prior_tied, prior_free)
 
@@ -764,6 +878,15 @@ function _split_mn_prior(
     )
 end
 
+# A unit's part of a matrix-normal prior on the columns `cols`: that on its `own` ones,
+# where another unit prices the others.
+function _owned_mn_prior(
+    prior::MNPrior, own::AbstractVector{Int}, cols::AbstractVector{Int}
+)
+    others = setdiff(cols, own)
+    return last(_split_mn_prior(prior, others, own, "a regression shared in part"))
+end
+
 """
     _partial_tied_regression(Szz, Szy, Σ, priors, tied, context) -> Vector{Matrix}
 
@@ -791,10 +914,16 @@ So the cheap pooled path, the whole-regression GLS and this one are the same
 estimator seen at three levels of sharing, and a partial tie costs one extra
 `|free|`-square solve per unit on top of the tied fit.
 
-A per-unit matrix-normal `prior` is folded into that unit's statistics for the
-free block and passed through for the shared one (from unit 1, the unit the
-shared value is stored on) — see [`_split_mn_prior`](@ref) for when that split
-is available.
+A matrix-normal prior is scaled by the residual covariance, so the prior on the shared
+columns is counted once per `Σ`, as for a regression tied whole. `noise_slots[u]` is the
+version of `Σ` that unit `u` has; by default all units share one. When every unit has a
+`Σ` of its own, each has its whole prior. When some share one, the prior splits: every
+unit has the part on its free columns, and the first unit with each `Σ` that on the shared
+ones too — see [`_split_mn_prior`](@ref) for when that split is available.
+
+`held[u]`, a `p × m` matrix, keeps unit `u`'s free columns at that matrix's; its
+statistics still inform the shared ones. `blocks=true` solves for the shared columns with
+[`_tied_gls_blocks`](@ref), for ties whose system is too large to form.
 """
 function _partial_tied_regression(
     Szz::AbstractVector{<:AbstractMatrix{T}},
@@ -802,7 +931,10 @@ function _partial_tied_regression(
     Σ::AbstractVector{<:AbstractMatrix{T}},
     priors::AbstractVector,
     tied::AbstractVector{Int},
-    context::AbstractString,
+    context::AbstractString;
+    noise_slots::AbstractVector{Int}=ones(Int, length(Szz)),
+    held::AbstractVector=fill(nothing, length(Szz)),
+    blocks::Bool=false,
 ) where {T<:Real}
     m = size(Szz[1], 1)
     U = length(Szz)
@@ -814,6 +946,7 @@ function _partial_tied_regression(
         return [copy(W) for _ in 1:U]
     end
 
+    priced = _distinct_by_slot(noise_slots, 1:U)    # the first unit with each `Σ`
     prior_tied = nothing
     Sff = Vector{Matrix{T}}(undef, U)   # free Gram, prior-augmented
     Sfy = Vector{Matrix{T}}(undef, U)   # free cross-product, prior-augmented
@@ -822,31 +955,52 @@ function _partial_tied_regression(
     Szy_r = Vector{Matrix{T}}(undef, U)
 
     for u in 1:U
-        pt, pf = _split_mn_prior(priors[u], tied, free, context)
-        u == 1 && (prior_tied = pt)
+        Gu, Yu, pt, pf = Szz[u], Szy[u], nothing, nothing
+        if length(priced) == U
+            Gu, Yu = _add_mn_prior(Gu, Yu, priors[u])
+        else
+            pt, pf = _split_mn_prior(priors[u], tied, free, context)
+            u == 1 && (prior_tied = pt)
+        end
 
-        Aff = Matrix(@view Szz[u][free, free])
-        Aft = Matrix(@view Szz[u][free, tied])
-        Att = Matrix(@view Szz[u][tied, tied])
-        Yf = Matrix(@view Szy[u][free, :])
-        Yt = Matrix(@view Szy[u][tied, :])
+        Aff = Matrix(@view Gu[free, free])
+        Aft = Matrix(@view Gu[free, tied])
+        Att = Matrix(@view Gu[tied, tied])
+        Yf = Matrix(@view Yu[free, :])
+        Yt = Matrix(@view Yu[tied, :])
+        # unit 1's is `prior_tied`
+        u > 1 && u in priced && ((Att, Yt) = _add_mn_prior(Att, Yt, pt))
         if pf !== nothing
             Aff .+= pf.Λ
             Yf .+= pf.Λ * transpose(pf.M₀)
         end
+        Sff[u], Sfy[u], Sft[u] = Aff, Yf, Aft
 
+        if held[u] !== nothing
+            Szz_r[u] = Att
+            Szy_r[u] = Yt - transpose(Aft) * transpose(held[u][:, free])
+            continue
+        end
         Fchol = cholesky(Symmetric(Aff))
         Szz_r[u] = Att - transpose(Aft) * (Fchol \ Aft)
         Szy_r[u] = Yt - transpose(Aft) * (Fchol \ Yf)
-        Sff[u], Sfy[u], Sft[u] = Aff, Yf, Aft
     end
 
-    W_tied = _tied_gls_regression(Szz_r, Szy_r, Σ, prior_tied, Σ[1])
+    W_tied = if blocks
+        Szz_r[1], Szy_r[1] = _add_mn_prior(Szz_r[1], Szy_r[1], prior_tied)
+        _tied_gls_blocks(Szz_r, Szy_r, Σ)
+    else
+        _tied_gls_regression(Szz_r, Szy_r, Σ, prior_tied, Σ[1])
+    end
 
     p = size(W_tied, 1)
     out = Vector{Matrix{T}}(undef, U)
     for u in 1:U
-        W_free = (transpose(Sfy[u]) - W_tied * transpose(Sft[u])) / Symmetric(Sff[u])
+        W_free = if held[u] === nothing
+            (transpose(Sfy[u]) - W_tied * transpose(Sft[u])) / Symmetric(Sff[u])
+        else
+            held[u][:, free]
+        end
         W = Matrix{T}(undef, p, m)
         W[:, tied] .= W_tied
         W[:, free] .= W_free
@@ -940,13 +1094,19 @@ function _grouped_dyn_tied_cols(ldss, slots)
     return length(cols) == ldss[1].latent_dim + 1 + ldss[1].ux_dim ? Int[] : cols
 end
 
-function _grouped_dyn_prior_cols(ldss, slots)
+#= The columns of its `[A b B]` that each unit's prior prices (`nothing`: all), when the
+dynamics slots share some of them. `Q` scales the prior, so the one on the shared columns
+counts once per `Q`, with the first dynamics slot that has it: `_tied_prior_cols` for units
+that may share some of their `Q`s. =#
+function _grouped_dyn_prior_cols(ldss, slots, slots_q)
     tied = _grouped_dyn_tied_cols(ldss, slots)
     isempty(tied) && return nothing
     width = ldss[1].latent_dim + 1 + ldss[1].ux_dim
     free = setdiff(1:width, tied)
-    reference = first(slots)
-    return Union{Nothing,Vector{Int}}[s == reference ? nothing : free for s in slots]
+    first_slot(q) = slots[findfirst(==(q), slots_q)]
+    return Union{Nothing,Vector{Int}}[
+        s == first_slot(q) ? nothing : free for (s, q) in zip(slots, slots_q)
+    ]
 end
 
 function _grouped_update_A_b!(
@@ -975,7 +1135,8 @@ function _grouped_update_A_b!(
             [ldss[u].state_model.Q for u in reps],
             [ldss[u].state_model.AB_prior for u in reps],
             tied,
-            "partial dynamics depends_on",
+            "partial dynamics depends_on";
+            noise_slots=slots_q[reps],
         )
         for (j, units) in enumerate(groups), u in units
             _unpack_dyn_W!(ldss[u], W[j])
@@ -988,11 +1149,19 @@ function _grouped_update_A_b!(
             # One `Q` over these units ⇒ it divides out and pooled OLS is exact.
             update_A_b!(lds, _pool_dyn!(bufs, sufs, units), sws)
         elseif lds.fit_bool[_G_AB]
+            #= The prior's row scale is `Q`. Units with different `Q`s are different
+            instances of the prior, one per `Q`, which is how the update of `Q` and the
+            log prior count it. =#
+            priced = _distinct_by_slot(slots_q, units)
+            stats = map(units) do u
+                prior = u in priced ? ldss[u].state_model.AB_prior : nothing
+                _add_mn_prior(sufs[u].dyn_xx[].mat, sufs[u].dyn_xy, prior)
+            end
             W = _tied_gls_regression(
-                [sufs[u].dyn_xx[].mat for u in units],
-                [sufs[u].dyn_xy for u in units],
+                first.(stats),
+                last.(stats),
                 [ldss[u].state_model.Q for u in units],
-                lds.state_model.AB_prior,
+                nothing,
                 lds.state_model.Q,
             )
             _unpack_dyn_W!(lds, W)
@@ -1047,14 +1216,13 @@ end
 
 Which columns of a stacked regression's matrix-normal prior each of the
 `nunits` regime-major units prices, when the regression is tied across the `K`
-discrete states on `tied_cols` only.
+discrete states on `tied_cols` only, and so is its residual covariance.
 
-A partial tie fits the shared columns once, under the first regime's prior and
-noise, and each regime's free columns under its own (see
-[`_partial_tied_regression`](@ref)). The prior is then one factor on the shared
-block plus one per regime on its free block, and the covariance update and the
-ELBO must count it the same way: the first regime's units own every column, the
-others only their free ones. With nothing tied, or everything, each unit's
+A partial tie fits the shared columns once, under one prior, and each regime's free
+columns under its own (see [`_partial_tied_regression`](@ref)). The prior is then one
+factor on the shared block plus one per regime on its free block, and the covariance
+update and the ELBO must count it the same way: the first regime's units own every
+column, the others only their free ones. With nothing tied, or everything, each unit's
 regression is one whole matrix under one prior, and this returns `nothing`.
 """
 function _owned_prior_cols(tied_cols::AbstractVector{Int}, width::Int, K::Int, nunits::Int)
@@ -1062,6 +1230,26 @@ function _owned_prior_cols(tied_cols::AbstractVector{Int}, width::Int, K::Int, n
     ncells = nunits ÷ K
     free = setdiff(1:width, tied_cols)
     return Union{Nothing,Vector{Int}}[u <= ncells ? nothing : free for u in 1:nunits]
+end
+
+"""
+    _tied_prior_cols(tied_cols, width, tied_noise, K, nunits) -> Vector or nothing
+
+The columns of a stacked regression's matrix-normal prior that each unit prices when the
+regression is tied on `tied_cols` (`nothing`, for a unit or for every one: all of them).
+Its residual covariance is tied too (`tied_noise`), or every regime has its own.
+
+The covariance scales the prior. Regimes with covariances of their own therefore each have
+the whole prior, on the shared columns too, and it is counted once per regime. Regimes with
+one covariance have the prior on the shared columns once ([`_owned_prior_cols`](@ref)). So
+no regime is special, and the fit does not depend on their order.
+"""
+function _tied_prior_cols(
+    tied_cols::AbstractVector{Int}, width::Int, tied_noise::Bool, K::Int, nunits::Int
+)
+    owned = _owned_prior_cols(tied_cols, width, K, nunits)
+    (tied_noise || owned === nothing) && return owned
+    return fill!(owned, nothing)
 end
 
 @inline _unit_prior_cols(::Nothing, ::Int) = nothing
@@ -1125,13 +1313,20 @@ function _grouped_update_C_d!(
             else
                 setdiff(1:size(sufs[units[1]].obs_xx[].mat, 1), mask)
             end
+            # The prior once per `R`, as the dynamics' once per `Q` (`_grouped_update_A_b!`).
+            priced = _distinct_by_slot(slots_r, units)
+            stats = map(units) do u
+                prior = u in priced ? ldss[u].obs_model.CD_prior : nothing
+                _add_mn_prior(
+                    sufs[u].obs_xx[].mat, sufs[u].obs_xy, _masked_mn_prior(prior, mask)
+                )
+            end
             V = _tied_gls_regression(
-                [sufs[u].obs_xx[].mat for u in units],
-                [sufs[u].obs_xy for u in units],
+                first.(stats),
+                last.(stats),
                 [ldss[u].obs_model.R for u in units],
-                lds.obs_model.CD_prior,
-                lds.obs_model.R,
-                ;
+                nothing,
+                lds.obs_model.R;
                 free_cols=free_cols,
             )
             _unpack_obs_V!(lds, V)
@@ -1405,7 +1600,7 @@ function _grouped_state_mstep!(
         slots[_G_Q],
         slots[_G_AB],
         sws;
-        prior_cols=_grouped_dyn_prior_cols(ldss, slots[_G_AB]),
+        prior_cols=_grouped_dyn_prior_cols(ldss, slots[_G_AB], slots[_G_Q]),
     )
     return nothing
 end
@@ -1473,12 +1668,16 @@ end
 
 `log p(θ)` for the state-side parameters of a grouped model: the IW terms once
 per covariance version, the MN terms once per distinct regression/covariance
-pair.
+pair. `ab_cols[u]` are the columns of `[A b B]` that unit `u`'s prior prices
+(`nothing`: all); another unit prices the rest, so the prior must split there
+([`_split_mn_prior`](@ref)).
 """
 function _grouped_state_prior_logdensity(
     ldss::AbstractVector, slots::AbstractVector{Vector{Int}}, ::Type{T}; ab_cols=nothing
 ) where {T<:Real}
-    ab_cols === nothing && (ab_cols = _grouped_dyn_prior_cols(ldss, slots[_G_AB]))
+    if ab_cols === nothing
+        ab_cols = _grouped_dyn_prior_cols(ldss, slots[_G_AB], slots[_G_Q])
+    end
     gauge = first(ldss).state_model.gauge
     total = gauge === nothing ? zero(T) : gauge.logprior_offset
     for u in _slot_representatives(slots[_G_P0])
@@ -1487,7 +1686,7 @@ function _grouped_state_prior_logdensity(
     end
     for u in _slot_representatives(slots[_G_Q])
         sm = ldss[u].state_model
-        sm.Q_prior === nothing || (total += iw_logprior_term(sm.Q, sm.Q_prior))
+        sm.Q_prior === nothing || (total += _covariance_prior_term(sm.Q, sm.Q_prior))
     end
     for u in _pair_slot_representatives(slots[_G_X0], slots[_G_P0])
         sm = ldss[u].state_model
@@ -1504,9 +1703,8 @@ function _grouped_state_prior_logdensity(
         if cols === nothing
             total += mn_logprior_term(W_ab, sm.Q, sm.AB_prior)
         else
-            total += mn_logprior_term(
-                W_ab[:, cols], sm.Q, _restrict_mn_prior(sm.AB_prior, cols)
-            )
+            prior = _owned_mn_prior(sm.AB_prior, cols, axes(W_ab, 2))
+            total += mn_logprior_term(W_ab[:, cols], sm.Q, prior)
         end
     end
     return total
@@ -1540,11 +1738,12 @@ function _grouped_gaussian_obs_prior_logdensity(
         if mask === nothing && owned === nothing
             total += mn_logprior_term(W_cd, om.R, om.CD_prior)
         else
-            free = owned === nothing ? collect(axes(W_cd, 2)) : collect(owned)
-            mask === nothing || (free = setdiff(free, mask))
-            total += mn_logprior_term(
-                W_cd[:, free], om.R, _restrict_mn_prior(om.CD_prior, free)
-            )
+            # the columns that are not held at zero, and the unit's own among them
+            fitted = collect(axes(W_cd, 2))
+            mask === nothing || setdiff!(fitted, mask)
+            free = owned === nothing ? fitted : intersect(owned, fitted)
+            prior = _owned_mn_prior(om.CD_prior, free, fitted)
+            total += mn_logprior_term(W_cd[:, free], om.R, prior)
         end
     end
     return total

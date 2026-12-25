@@ -971,9 +971,11 @@ with ``S`` the residual scatter over ``N`` observations, and
 ``+1`` of the textbook normal–inverse-Wishart mode is the ``q = 1`` case of ``x_0``. The
 coefficient update above does not involve ``\Sigma``, so it is unchanged. A covariance
 shared by several coefficient versions (a `depends_on` group, or a covariance tied across
-the states of an [`SLDS`](@ref)) adds each version's ``q``; under a partial tie of a
-regression across discrete states the shared columns carry one prior factor, on the
-first state, and each state's free columns one each.
+the states of an [`SLDS`](@ref)) adds each version's ``q``; when discrete states or groups
+that share the covariance share a part of the regression too, the shared columns carry one
+prior factor and each version's free columns one each. That needs a ``\Lambda`` that does not
+couple the two, and any other throws. Where every state or group has a covariance of its own,
+each has the whole prior under it, whatever is shared.
 
 The reported ELBO includes these log-priors up to constants that depend only on the
 hyperparameters (``2\pi`` and ``\Lambda`` factors, the inverse-Wishart normalizer), so it is

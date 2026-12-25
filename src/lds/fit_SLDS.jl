@@ -2849,35 +2849,37 @@ function _slds_chain_prior_logdensity(slds::SLDS{T}) where {T<:Real}
 end
 
 """
-    _slds_units_prior_logdensity(unit_lds, cell_slot, K, tied, T)
+    _slds_units_prior_logdensity(unit_lds, cell_slot, K, tied, T;
+                                 tied_initial=(true, true))
 
 The prior over the `K · ncells` regime-major `(regime, cell)` units: the
 grouped model's per-version prior terms, with each group's versions combining
 its per-cell slots and its tie across regimes exactly as the M-step combines
-them ([`_slds_unit_slots`](@ref)). An ungrouped model is the one-cell case.
+them ([`_slds_unit_slots`](@ref), [`_tied_prior_cols`](@ref)). An ungrouped model is the
+one-cell case.
+
+`tied_initial` says whether the regimes share `x0` and `P0`.
 """
 function _slds_units_prior_logdensity(
     unit_lds::AbstractVector,
     cell_slot::AbstractVector{Vector{Int}},
     K::Int,
     tied::AbstractVector{Symbol},
-    ::Type{T},
+    ::Type{T};
+    tied_initial::NTuple{2,Bool}=(true, true),
 ) where {T<:Real}
     lds1 = unit_lds[1]
-    slots = _slds_unit_slots(lds1, cell_slot, K, tied)
+    slots = _slds_unit_slots(lds1, cell_slot, K, tied; tied_initial)
     D = lds1.latent_dim
     nunits = length(unit_lds)
-    #= A partial tie prices its shared columns once — see `_owned_prior_cols` —
-    exactly as the regression and the noise updates do. =#
-    ab_cols = _owned_prior_cols(
-        _tied_dyn_cols(tied, D, lds1.ux_dim), D + 1 + lds1.ux_dim, K, nunits
-    )
+    # The prior of a partial tie is priced as the regression and the noise updates price it.
+    dyn_cols = _tied_dyn_cols(tied, D, lds1.ux_dim)
+    ab_cols = _tied_prior_cols(dyn_cols, D + 1 + lds1.ux_dim, :Q in tied, K, nunits)
     function cd_cols(key)
         member = key === nothing ? lds1 : _obs_view(lds1, key)
-        width = D + 1 + member.uy_dim
-        return _owned_prior_cols(
-            _tied_obs_cols(tied, D, member.uy_dim, key), width, K, nunits
-        )
+        obs_cols = _tied_obs_cols(tied, D, member.uy_dim, key)
+        tie_r = _tied_name(:R, key) in tied
+        return _tied_prior_cols(obs_cols, D + 1 + member.uy_dim, tie_r, K, nunits)
     end
     state = _slds_state_prior_logdensity(
         lds1.state_model, unit_lds, slots, K, tied, T; ab_cols=ab_cols
@@ -2886,24 +2888,26 @@ function _slds_units_prior_logdensity(
 end
 
 """
-    _slds_unit_slots(lds1, cell_slot, K, tied) -> Vector{Vector{Int}}
+    _slds_unit_slots(lds1, cell_slot, K, tied; tied_initial=(true, true))
+        -> Vector{Vector{Int}}
 
 For every parameter group, in `cell_slot`'s layout, the version each of the
-`K · ncells` regime-major units uses. `x0`/`P0` are always shared across
-regimes. A stacked regression counts as tied only when it is tied whole: a
-partial tie leaves each regime a matrix of its own, whose prior prices its free
-columns, while the shared columns' prior is counted once, on the first regime
-(see [`_owned_prior_cols`](@ref)).
+`K · ncells` regime-major units uses. `x0`/`P0` are shared across regimes as
+`tied_initial` says: always, in an SLDS.
+A stacked regression counts as tied only when it is tied whole: a
+partial tie leaves each regime a matrix of its own. Which of its columns that
+regime's prior prices is [`_tied_prior_cols`](@ref)'s.
 """
 function _slds_unit_slots(
     lds1::LinearDynamicalSystem,
     cell_slot::AbstractVector{Vector{Int}},
     K::Int,
-    tied::AbstractVector{Symbol},
+    tied::AbstractVector{Symbol};
+    tied_initial::NTuple{2,Bool}=(true, true),
 )
     D = lds1.latent_dim
     tie_dyn = length(_tied_dyn_cols(tied, D, lds1.ux_dim)) == D + 1 + lds1.ux_dim
-    tie_state = (true, true, tie_dyn, :Q in tied)
+    tie_state = (tied_initial..., tie_dyn, :Q in tied)
     out = [
         _grouped_unit_slots(cell_slot[g], K, g <= 4 ? tie_state[g] : false) for
         g in eachindex(cell_slot)
@@ -3663,6 +3667,23 @@ _block_group(::_ObsBlock) = _G_CD
 _block_width(::_DynBlock, lds) = lds.latent_dim + 1 + lds.ux_dim
 _block_width(::_ObsBlock, lds) = lds.latent_dim + 1 + lds.uy_dim
 
+# The regression a regime has, `[A b B]` or `[C d D]`.
+function _block_weights(block::_DynBlock, lds)
+    W = similar(lds.state_model.A, lds.latent_dim, _block_width(block, lds))
+    return _pack_dyn_W!(W, lds)
+end
+function _block_weights(block::_ObsBlock, lds)
+    V = similar(lds.obs_model.C, lds.obs_dim, _block_width(block, lds))
+    return _pack_obs_V!(V, lds)
+end
+
+# Whether the tied columns are those of `B`, and no other.
+function _ties_inputs_alone(::_DynBlock, lds, cols)
+    D = lds.latent_dim
+    return lds.ux_dim > 0 && cols == (D + 2):(D + 1 + lds.ux_dim)
+end
+_ties_inputs_alone(::_ObsBlock, lds, cols) = false
+
 _block_write!(::_DynBlock, lds, W) = _unpack_dyn_W!(lds, W)
 function _block_write!(::_ObsBlock, lds, W)
     return _unpack_obs_V!(lds, W)
@@ -3677,8 +3698,8 @@ function _block_grouped_update!(::_ObsBlock, ldss, sufs, slots, noise_slots, sws
 end
 
 """
-    _slds_update_regression!(block, slds, sufs, tied_cols, noise_slots, sws, bufs, K)
-        -> Vector{Int}
+    _slds_update_regression!(block, slds, sufs, tied_cols, noise_slots, sws, bufs, K;
+                             held=falses(K)) -> Vector{Int}
 
 Fit one stacked regression across the regimes and return its slot vector — which
 regimes ended up sharing a value, for the covariance update that follows.
@@ -3688,7 +3709,14 @@ which picks the pooled or the generalized-least-squares estimator from whether
 the regimes also share the covariance. A partial tie goes to
 [`_partial_tied_regression`](@ref), which writes every regime's stacked matrix
 directly — so its slots are all distinct: the regimes agree on the tied columns
-and differ everywhere else.
+and differ everywhere else. It counts a prior on the regression once per
+covariance: in every regime when each has its own, and otherwise once
+on the shared columns ([`_tied_prior_cols`](@ref)). Where the inputs' weights `B`
+alone are tied and every regime has a `Q` of its own, the shared block is solved without
+forming its system ([`_tied_gls_blocks`](@ref)), which inputs by the hundred would make
+too large.
+
+`held` marks the regimes that keep the free columns they have.
 """
 function _slds_update_regression!(
     block,
@@ -3698,7 +3726,8 @@ function _slds_update_regression!(
     noise_slots::AbstractVector{Int},
     sws::SmoothWorkspace{T},
     bufs::GroupedSufBuffers{T},
-    K::Int,
+    K::Int;
+    held::AbstractVector{Bool}=falses(K),
 ) where {T<:Real}
     lds1 = ldss[1]
 
@@ -3741,7 +3770,10 @@ function _slds_update_regression!(
         [_block_noise(block, ldss[k]) for k in 1:K],
         [_masked_mn_prior(_block_prior(block, ldss[k]), masks[k]) for k in 1:K],
         tied_cols,
-        "tied_params",
+        "tied_params";
+        noise_slots,
+        held=[held[k] ? _block_weights(block, ldss[k]) : nothing for k in 1:K],
+        blocks=_ties_inputs_alone(block, lds1, tied_cols) && allunique(noise_slots),
     )
     for k in 1:K
         # Exactly zero, rather than solved to within roundoff of it.
@@ -3866,7 +3898,7 @@ function _slds_state_mstep!(
         slots_q,
         slots_ab,
         sws;
-        prior_cols=_owned_prior_cols(dyn_cols, D + 1 + ux_dim, K, length(ldss)),
+        prior_cols=_tied_prior_cols(dyn_cols, D + 1 + ux_dim, :Q in tied, K, length(ldss)),
     )
     return slots_ab
 end
@@ -4293,7 +4325,8 @@ function _slds_gaussian_obs_mstep!(
 ) where {T<:Real}
     lds1 = ldss[1]
     obs_cols = _tied_obs_cols(tied, lds1.latent_dim, lds1.uy_dim, key)
-    slots_r = _tie_slots(_tied_name(:R, key) in tied, K)
+    tie_r = _tied_name(:R, key) in tied
+    slots_r = _tie_slots(tie_r, K)
     slots_cd = _slds_update_regression!(
         _ObsBlock(), ldss, sufs, obs_cols, slots_r, sws, bufs, K
     )
@@ -4304,7 +4337,7 @@ function _slds_gaussian_obs_mstep!(
         slots_r,
         slots_cd,
         sws;
-        prior_cols=_owned_prior_cols(obs_cols, width, K, length(ldss)),
+        prior_cols=_tied_prior_cols(obs_cols, width, tie_r, K, length(ldss)),
     )
     return nothing
 end
@@ -4393,13 +4426,16 @@ must declare the same labels — the grouping of trials is a property of the dat
 Pass `tied_params` — a `Symbol` or a collection of them — to share parameters
 across regimes instead of fitting one per regime. Names are the literal
 parameter names `depends_on` and `fit_bool` use, and each means itself: `:C` is
-`C`, not `[C d D]`. `tied_params = (:C, :d, :D, :R)` is the usual setup for
+`C`, not `[C d D]`. Two aliases name a whole part of the model: `:observation`
+(`C`, `d`, `D`, `R`) and `:dynamics` (`A`, `b`, `B`, `Q`).
+`tied_params = (:C, :d, :D, :R)` is the usual setup for
 neural data — the recording does not change when the dynamics do, so only
 `[A b B Q]` and the discrete chain switch, and the emission's parameter count is
 divided by `K`. `tied_params = (:A, :b, :B, :Q)` is the mirror image: one set of
 dynamics, switching emissions.
 
-`:x0` / `:P0` are accepted and ignored — an SLDS ties its initial state across
+`:x0` / `:P0` (or `:B0`, or the alias `:initial` for all of them) are accepted and
+ignored — an SLDS ties its initial state across
 regimes unconditionally. Combined with `depends_on` the tie is *within* a group:
 each session keeps its own version, shared by every regime. Tied parameters are
 broadcast before the first E-step, so no regime ever infers `q(x)` / `q(z)`
@@ -4412,7 +4448,9 @@ pooled M-step (`O(m³)`), and so is tying a covariance on its own. Tying a
 regression while its covariance still switches makes the shared fit a
 generalized least-squares problem coupling the output rows (`O((p·m)³)`), and
 tying only *part* of one adds a Frisch–Waugh projection in front of that. Both
-are exact; tie the covariance alongside its regression when you can.
+are exact; tie the covariance alongside its regression when you can. `:B` tied alone,
+with `Q` free, is solved without forming that problem's system, at the cost of two
+eigendecompositions for two regimes.
 
 A partial tie has no reduction for a Poisson `[C d D]`, which is fitted by
 LBFGS rather than from sufficient statistics, or alongside `depends_on`, which
