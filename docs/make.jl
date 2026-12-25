@@ -51,6 +51,7 @@ makedocs(;
             "Linear Dynamical Systems" => "LinearDynamicalSystems.md",
             "Switching Linear Dynamical Systems" => "SLDS.md",
             "Changepoint Linear Dynamical Systems" => "ChangepointLDS.md",
+            "Mixtures of Linear Dynamical Systems" => "MixtureLDS.md",
         ],
         "Tutorials" => [
             "Gaussian LDS Example" => "tutorials/gaussian_latent_dynamics_example.md",

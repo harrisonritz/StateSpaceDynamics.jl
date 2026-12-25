@@ -429,7 +429,7 @@ their part of the model, and `:B0` for `:x0` (`_TIED_ALIASES`).
 
 `always` names the parameters that the model shares in any case. They are accepted
 and dropped: an SLDS ties its initial state across regimes unconditionally (see
-`_ALWAYS_TIED`). A model that shares nothing unasked passes `()`.
+`_ALWAYS_TIED`). A [`MixtureLDS`](@ref) shares nothing unasked, and passes `()`.
 """
 function _resolve_tied_params(
     sm::AbstractStateModel, om::AbstractObservationModel, tied_params; always=_ALWAYS_TIED

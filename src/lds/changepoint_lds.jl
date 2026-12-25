@@ -90,6 +90,10 @@ function ChangepointJump(
     return ChangepointJump{T}(kind, zeros(T, D, length(branches)), Vs, priors, fit)
 end
 
+# The statistics of an E-step of any model whose regimes differ in their dynamics:
+# `dyn_n`, `dyn_xx`, `dyn_xy` and `dyn_yy`, one entry per regime, as in `_ChangepointStats`.
+abstract type _RegimeStats{T<:Real} end
+
 #= What the uncertainty of the dynamics' parameters costs a transition, the same in every
 regime (`_transition_charge`): that of one LDS fitted to all transitions. For the
 posterior means `Â` and `B̂` and `Q̃ = E[Q⁻¹]⁻¹`,
@@ -550,7 +554,7 @@ regressors (`_xx`), of the regressors with the outcomes (`_xy`) and of the outco
   - `init_`: the first bin, with regressors `u0`.
   - `jump_`, one entry per branch: the change's own transition, from the previous state
     (`p`) to the current one (`c`), when the model has a jump. =#
-struct _ChangepointStats{T<:Real}
+struct _ChangepointStats{T<:Real} <: _RegimeStats{T}
     dyn_n::Vector{T}
     dyn_xx::Vector{Matrix{T}}
     dyn_xy::Vector{Matrix{T}}
@@ -604,7 +608,7 @@ _add_stat!(a::AbstractArray{<:Real}, b) = (a .+= b)
 _add_stat!(a::Base.RefValue, b) = (a[] += b[])
 _add_stat!(a::AbstractVector{<:AbstractArray}, b) = foreach(_add_stat!, a, b)
 
-function _add_stats!(a::_ChangepointStats, b::_ChangepointStats)
+function _add_stats!(a::S, b::S) where {S<:_RegimeStats}
     foreach(name -> _add_stat!(getfield(a, name), getfield(b, name)), fieldnames(typeof(a)))
     return a
 end
@@ -786,6 +790,9 @@ transitions of its own takes the pooled dynamics, rather than keep the old ones
 dynamics, two more things depend on how many transitions a regime has of its own, and are
 made to be those of one LDS: `_transition_charge` and `_pooling_weights`.)
 
+The functions below take the regimes' LDSs and their transition statistics, and so serve
+every model whose regimes share the emission.
+
 `W` depends on the `Aₖ` and they on `W`. One step of each per iteration would let the two
 move in turns only, and EM would crawl wherever the inputs and the past state explain the
 same thing. So the M-step solves for them together (`_settle_inputs!`), from the same
@@ -801,7 +808,7 @@ struct _AllTransitions{T<:Real}
 end
 
 # `nothing` without any transition: when every trial jumps in its only one.
-function _all_transitions(st::_ChangepointStats)
+function _all_transitions(st::_RegimeStats)
     n = sum(st.dyn_n)
     n > 0 || return nothing
     return _AllTransitions(n, sum(st.dyn_xx), sum(st.dyn_xy), sum(st.dyn_yy), st.dyn_n ./ n)
@@ -823,7 +830,7 @@ function _common_weights(common::_CommonInputs, ldss)
 end
 
 # Add the pull that does not depend on `W` to `st`; `nothing` when there is no more to add.
-function _pool_transitions!(st::_ChangepointStats{T}, D::Int, shrink::NamedTuple) where {T}
+function _pool_transitions!(st::_RegimeStats{T}, D::Int, shrink::NamedTuple) where {T}
     within, scale = T(shrink.within), inv(one(T) + T(shrink.within))
     extra = scale * T(shrink.inputs - shrink.within)
     total = _all_transitions(st)
@@ -847,7 +854,7 @@ function _pool_transitions!(st::_ChangepointStats{T}, D::Int, shrink::NamedTuple
 end
 
 # Add the part of the pull that depends on the common weights, `Wt = W'`.
-function _pull_inputs!(st::_ChangepointStats, common::_CommonInputs, Wt::AbstractMatrix)
+function _pull_inputs!(st::_RegimeStats, common::_CommonInputs, Wt::AbstractMatrix)
     GWt = common.gram.mat * Wt
     WGW = _symmetrized(Wt' * GWt)
     for k in eachindex(st.dyn_n)
@@ -859,22 +866,22 @@ function _pull_inputs!(st::_ChangepointStats, common::_CommonInputs, Wt::Abstrac
 end
 
 # Pool the statistics, with the common weights at the regimes' present `A`.
-_shrink_dynamics!(st::_ChangepointStats, cp::ChangepointLDS, ::Nothing) = st
-function _shrink_dynamics!(st::_ChangepointStats, cp::ChangepointLDS, shrink::NamedTuple)
-    common = _pool_transitions!(st, cp.LDSs[1].latent_dim, shrink)
+_shrink_dynamics!(st::_RegimeStats, ldss::AbstractVector, ::Nothing) = st
+function _shrink_dynamics!(st::_RegimeStats, ldss::AbstractVector, shrink::NamedTuple)
+    common = _pool_transitions!(st, ldss[1].latent_dim, shrink)
     common === nothing && return st
-    return _pull_inputs!(st, common, _common_weights(common, cp.LDSs))
+    return _pull_inputs!(st, common, _common_weights(common, ldss))
 end
 
 # The same with the common weights and the regimes' dynamics solved for together. It
 # moves the regimes' `A`, `b` and `B`, which the M-step then sets from the statistics.
-_settle_dynamics!(st::_ChangepointStats, cp::ChangepointLDS, ::Nothing, sufs, sws) = st
+_settle_dynamics!(st::_RegimeStats, ldss::AbstractVector, ::Nothing, sufs, sws) = st
 function _settle_dynamics!(
-    st::_ChangepointStats, cp::ChangepointLDS, shrink::NamedTuple, sufs, sws
+    st::_RegimeStats, ldss::AbstractVector, shrink::NamedTuple, sufs, sws
 )
-    common = _pool_transitions!(st, cp.LDSs[1].latent_dim, shrink)
+    common = _pool_transitions!(st, ldss[1].latent_dim, shrink)
     common === nothing && return st
-    return _pull_inputs!(st, common, _settle_inputs!(st, cp, common, sufs, sws))
+    return _pull_inputs!(st, common, _settle_inputs!(st, ldss, common, sufs, sws))
 end
 
 const _CHANGEPOINT_SETTLE_SWEEPS = 40
@@ -888,16 +895,16 @@ latents over all transitions, in units of the innovations, squared: it does not 
 the latents' coordinates. After `sweeps` sweeps the last weights are used as they are, with
 a warning: the M-step is then not exactly the one that `shrink` asks for. =#
 function _settle_inputs!(
-    st::_ChangepointStats{T},
-    cp::ChangepointLDS{T},
+    st::_RegimeStats{T},
+    ldss::AbstractVector,
     common::_CommonInputs{T},
     sufs,
     sws;
     sweeps::Int=_CHANGEPOINT_SETTLE_SWEEPS,
 ) where {T<:Real}
-    ldss, starved = cp.LDSs, _changepoint_starved(cp, st)
+    starved = _changepoint_starved(ldss, st)
     for k in eachindex(ldss)
-        _changepoint_sufficient!(sufs[k], st, k; warn_on_ridge=false)
+        _dynamics_sufficient!(sufs[k], st, k; warn_on_ridge=false)
     end
     own = [copy(xy) for xy in st.dyn_xy]
     r = (size(own[1], 1) - size(common.xy[1], 1) + 1):size(own[1], 1)
@@ -934,8 +941,8 @@ function _settle_inputs!(
         end
     end
     @warn(
-        "the common input weights of a changepoint fit with `shrink` did not converge in " *
-            "an M-step; the last ones are used. Shown once.",
+        "the common input weights of a fit with `shrink` did not converge in an M-step; " *
+            "the last ones are used. Shown once.",
         sweeps,
         last_step = sqrt(sum(abs2, f_last)),
         tolerance = sqrt(_CHANGEPOINT_SETTLE_TOL),
@@ -955,20 +962,25 @@ function _transitions_sufficient!(
     return suf
 end
 
-# Write regime `k`'s statistics into `suf`; for `k = 1`, also those of the emission and
-# the initial state, which the regimes share.
+# Write the statistics of regime `k`'s transitions into `suf`.
+function _dynamics_sufficient!(
+    suf::SufficientStatistics,
+    st::_RegimeStats,
+    k::Int;
+    whose::String="regime $k's",
+    warn_on_ridge::Bool=true,
+)
+    return _transitions_sufficient!(
+        suf, st.dyn_n[k], st.dyn_xx[k], st.dyn_xy[k], st.dyn_yy[k]; whose, warn_on_ridge
+    )
+end
+
+# The same for a changepoint model; for `k = 1`, also those of the emission and the
+# initial state, which the regimes share.
 function _changepoint_sufficient!(
     suf::SufficientStatistics{T}, st::_ChangepointStats{T}, k::Int; warn_on_ridge::Bool=true
 ) where {T<:Real}
-    _transitions_sufficient!(
-        suf,
-        st.dyn_n[k],
-        st.dyn_xx[k],
-        st.dyn_xy[k],
-        st.dyn_yy[k];
-        whose="regime $k's",
-        warn_on_ridge,
-    )
+    _dynamics_sufficient!(suf, st, k; warn_on_ridge)
     k == 1 || return suf
     suf.init_n = st.init_n[]
     suf.init_xy[1, :] .= st.init_x
@@ -999,27 +1011,23 @@ tied, this is the charge of that LDS.
 
 As in the LDS's M-step, the posteriors come from the `Q` and the hyperparameters before the
 update, and are priced at the `Q` after it, so there are two steps. =#
-function _average_noise(cp::ChangepointLDS, share::AbstractVector)
-    return Matrix(
-        Symmetric(sum(w .* lds.state_model.Q for (w, lds) in zip(share, cp.LDSs)))
-    )
+function _average_noise(ldss::AbstractVector, share::AbstractVector)
+    return Matrix(Symmetric(sum(w .* lds.state_model.Q for (w, lds) in zip(share, ldss))))
 end
 
 # The first step: for every regime, `q(A)` and the covariance of `vec B` under its priors
-# (`nothing` without them), with the transitions they are from. `suf` is scratch.
-_charge_posteriors(::ChangepointLDS, total, suf) = nothing
-_charge_posteriors(::_StructuredChangepointLDS, ::Nothing, suf) = nothing
+# (`nothing` without them), with the transitions they are from. `nothing` when no regime's
+# dynamics have a kernel prior. `suf` is scratch.
+_charge_posteriors(::Vector, ::Nothing, suf) = nothing
 function _charge_posteriors(
-    cp::_StructuredChangepointLDS{T},
-    total::_AllTransitions{T},
-    suf::SufficientStatistics{T},
+    ldss::Vector, total::_AllTransitions{T}, suf::SufficientStatistics{T}
 ) where {T<:Real}
     kernels(sm) = (_q_kernel(sm), _a_kernel(sm), _b_kernel(sm))
-    all(lds -> all(isnothing, kernels(lds.state_model)), cp.LDSs) && return nothing
+    all(lds -> all(isnothing, kernels(lds.state_model)), ldss) && return nothing
     (; n, xx, xy, yy) = total
     _transitions_sufficient!(suf, n, xx, xy, yy; whose="all regimes'", warn_on_ridge=false)
-    Qinv = _symmetric_inverse(_average_noise(cp, total.share))
-    regimes = map(cp.LDSs) do lds
+    Qinv = _symmetric_inverse(_average_noise(ldss, total.share))
+    regimes = map(ldss) do lds
         sm = lds.state_model
         _, ka, kb = kernels(sm)
         fitted = lds.fit_bool[3]             # parameters that are held keep their posterior
@@ -1043,16 +1051,15 @@ function _charge_posteriors(
 end
 
 # The second step.
-_transition_charge(::ChangepointLDS, ::Nothing) = nothing
-function _transition_charge(
-    cp::_StructuredChangepointLDS{T}, posteriors::NamedTuple
-) where {T<:Real}
+_transition_charge(::AbstractVector, ::Nothing) = nothing
+function _transition_charge(ldss::AbstractVector, posteriors::NamedTuple)
     (; n, share, regimes) = posteriors
-    D, m = cp.LDSs[1].latent_dim, cp.LDSs[1].ux_dim
-    Q = _average_noise(cp, share)
+    D, m = ldss[1].latent_dim, ldss[1].ux_dim
+    T = eltype(share)
+    Q = _average_noise(ldss, share)
     Qinv = _symmetric_inverse(Q)
     tilt, noise, inputs = zeros(T, D, D), zero(T), zeros(T, m, m)
-    for (w, lds, q) in zip(share, cp.LDSs, regimes)
+    for (w, lds, q) in zip(share, ldss, regimes)
         kq = _q_kernel(lds.state_model)
         q.A === nothing || (tilt .+= w .* _loading_excess(q.A, Qinv))
         q.B === nothing || (inputs .+= w .* _input_precision_spread(q.B, Q))
@@ -1078,10 +1085,10 @@ function _changepoint_mstep!(
     shrink=nothing,
 ) where {T<:Real}
     total = shrink === nothing ? nothing : _all_transitions(st)
-    posteriors = _charge_posteriors(cp, total, sufs[1])
-    _settle_dynamics!(st, cp, shrink, sufs, sws)
+    posteriors = _charge_posteriors(cp.LDSs, total, sufs[1])
+    _settle_dynamics!(st, cp.LDSs, shrink, sufs, sws)
     _changepoint_regimes_mstep!(cp, st, sufs, sws; share=_share_of(total))
-    cp.charge = _transition_charge(cp, posteriors)
+    cp.charge = _transition_charge(cp.LDSs, posteriors)
     cp.jump === nothing || _changepoint_jump_mstep!(cp.jump, st)
     _changepoint_hazard_mstep!(cp.hazard, d.uz, d.branch, d.onset, w, w0; until=d.until)
     _changepoint_gauge_step!(cp, sufs[1])
@@ -1091,7 +1098,7 @@ end
 _share_of(::Nothing) = nothing
 _share_of(total::_AllTransitions) = total.share
 
-_changepoint_starved(cp, st) = [n < cp.LDSs[1].latent_dim + 1 for n in st.dyn_n]
+_changepoint_starved(ldss, st) = [n < ldss[1].latent_dim + 1 for n in st.dyn_n]
 
 # `share` is for the hyperparameters of kernel priors, which a model with a plain emission
 # does not have.
@@ -1103,7 +1110,7 @@ function _changepoint_regimes_mstep!(
     share=nothing,
 ) where {T<:Real}
     lds1, suf = cp.LDSs[1], sufs[1]
-    for (k, starved) in enumerate(_changepoint_starved(cp, st))
+    for (k, starved) in enumerate(_changepoint_starved(cp.LDSs, st))
         starved && k > 1 && continue
         _changepoint_sufficient!(suf, st, k)
         if !starved
@@ -1134,7 +1141,7 @@ _changepoint_gauge_step!(::ChangepointLDS, suf) = nothing
 # initial state. A starved regime's statistics are written without a warning about their
 # rank, because nothing is fitted to them.
 function _changepoint_sufficients!(cp, sufs::AbstractVector, st::_ChangepointStats)
-    for (k, starved) in enumerate(_changepoint_starved(cp, st))
+    for (k, starved) in enumerate(_changepoint_starved(cp.LDSs, st))
         _changepoint_sufficient!(sufs[k], st, k; warn_on_ridge=!starved)
     end
     return sufs
@@ -1147,7 +1154,7 @@ function _changepoint_regimes_mstep!(
     sws::SmoothWorkspace{T};
     share=nothing,
 ) where {T<:Real}
-    held = _changepoint_starved(cp, st)
+    held = _changepoint_starved(cp.LDSs, st)
     _changepoint_sufficients!(cp, sufs, st)
     _shared_emission_mstep!(cp.LDSs, sufs, sufs[1], sws; held, share)
     return cp
@@ -1172,11 +1179,7 @@ function _apply_changepoint_gauge!(
     cp::_StructuredChangepointLDS, T::AbstractMatrix{R}
 ) where {R<:Real}
     _apply_shared_emission_gauge!(cp.LDSs, T)
-    if cp.charge !== nothing
-        (; tilt, noise, inputs) = cp.charge
-        Ti = inv(T)
-        cp.charge = _TransitionCharge{R}(Matrix(Symmetric(Ti' * tilt * Ti)), noise, inputs)
-    end
+    cp.charge = _gauge_charge(cp.charge, T)
     jp = cp.jump
     jp === nothing && return nothing
     D = size(T, 1)
@@ -1189,6 +1192,14 @@ function _apply_changepoint_gauge!(
         cp.LDSs[1].state_model.gauge.logprior_offset += (prior.ν + D + 1) * logabsdet(T)[1]
     end
     return nothing
+end
+
+# The regimes' common charge for the latents `T x`.
+_gauge_charge(::Nothing, T::AbstractMatrix) = nothing
+function _gauge_charge(charge::_TransitionCharge{R}, T::AbstractMatrix{R}) where {R<:Real}
+    (; tilt, noise, inputs) = charge
+    Ti = inv(T)
+    return _TransitionCharge{R}(Matrix(Symmetric(Ti' * tilt * Ti)), noise, inputs)
 end
 
 #= Prepare a model with a kernel-prior emission that has no `q(H)` yet, as
@@ -1225,10 +1236,11 @@ _start_changepoint_priors!(::ChangepointLDS, st, sufs, shrink=nothing) = false
 function _start_changepoint_priors!(cp::_StructuredChangepointLDS, st, sufs, shrink=nothing)
     any(_uses_kernel_noise_or_fixed_loading, cp.LDSs) || return false
     total = shrink === nothing ? nothing : _all_transitions(st)
-    _shrink_dynamics!(st, cp, shrink)
+    _shrink_dynamics!(st, cp.LDSs, shrink)
     _changepoint_sufficients!(cp, sufs, st)
     _start_shared_emission_priors!(cp.LDSs, sufs, sufs[1]; share=_share_of(total))
-    cp.charge = _transition_charge(cp, _charge_posteriors(cp, total, sufs[1]))
+    posteriors = _charge_posteriors(cp.LDSs, total, sufs[1])
+    cp.charge = _transition_charge(cp.LDSs, posteriors)
     return true
 end
 
@@ -1312,7 +1324,10 @@ priors, have posteriors, and the objective is the bound over those posteriors. T
 E-step is still exact given them. `start_rounds` is the maximum number of rounds in
 which the emission's kernel weights are fitted to the starting loading. With the
 emission's `gauge = :bound` the bound never falls while the priors' trees are held;
-`gauge = :moment` can lower it.
+`gauge = :moment` can lower it. A kernel prior on the loading together with kernel priors on
+`A`, `B` or `Q` is an exception, as it is for an LDS: the priors on the dynamics are seen
+through the posterior mean of the loading, and the loading's update does not take them into
+account. The bound can then fall, by little when every regime has many transitions.
 
 `shrink = (; within, inputs)` pulls the regimes' dynamics towards each other in every
 M-step, for data that do not determine each regime's own. Both are multiples of the
@@ -1530,19 +1545,21 @@ posteriors: it is tight in the latents and in the change.
 function elbo(cp::ChangepointLDS, y; depends_on=nothing, kwargs...)
     depends_on === nothing ||
         throw(ArgumentError("depends_on is not available in a changepoint LDS"))
-    _require_started_priors(cp)
+    _prepare_kernel_bound!(cp)
     return sum(trial_elbos(cp, y; kwargs...)) + _changepoint_logprior(cp)
 end
 
-_require_started_priors(::ChangepointLDS) = nothing
-function _require_started_priors(cp::_StructuredChangepointLDS)
+# What the bound needs of kernel priors on the dynamics or `R`: posteriors, and the counts
+# that this model's bound prices, where the regimes may come from the fit of an LDS.
+_prepare_kernel_bound!(::ChangepointLDS) = nothing
+function _prepare_kernel_bound!(cp::_StructuredChangepointLDS)
     _shared_emission_priors_started(cp.LDSs) || throw(
         ArgumentError(
             "the kernel priors on this model's dynamics (or R) have no posteriors yet, " *
             "which its bound needs; fit it first (fit!), or score it with loglikelihood",
         ),
     )
-    return nothing
+    return _shared_emission_prior_counts!(cp.LDSs)
 end
 
 """

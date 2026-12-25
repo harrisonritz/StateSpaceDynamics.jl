@@ -243,6 +243,29 @@ function test_kernel_changepoint_bound_is_the_integral()
     end
 end
 
+#= The bound of a model whose regimes are copies of one fitted LDS, before a fit of its own.
+The regimes' priors then hold what the LDS's bound counts, the transitions and the bins. With
+equal regimes a change has no effect, so the bound is linear in their number: the LDS's bound,
+and the terms of the dynamics' priors once more for every further regime. =#
+function test_kernel_changepoint_from_a_fitted_lds()
+    for (i, priors) in
+        enumerate(((; Q=true), (; R_prior=true), (; Q=true, A=true, B=true, R_prior=true)))
+        rng = MersenneTwister(60 + i)
+        Φ = kcp_basis(rng, 8, 4)
+        start = kcp_model(rng, 2, Φ, 2; q=2, priors...).LDSs[1]
+        lds = LinearDynamicalSystem(start.state_model, start.obs_model)
+        lens = fill(20, 30)
+        ux = kcp_inputs(rng, lens; q=2).ux
+        y = rand(rng, lds, lens; ux)[2]
+        fit!(lds, y; ux, max_iter=6, tol=0.0, progress=false)
+        function bound(K)
+            states = [deepcopy(lds.state_model) for _ in 1:K]
+            return elbo(changepoint_lds(deepcopy(lds.obs_model), states), y; ux)
+        end
+        @test 2 * bound(2) - bound(3) ≈ elbo(lds, y; ux) rtol = 1e-9
+    end
+end
+
 function test_kernel_changepoint_em_never_falls()
     cases = [
         (; K=2, Q=true, A=true, B=true, R_prior=true, jump=:none),

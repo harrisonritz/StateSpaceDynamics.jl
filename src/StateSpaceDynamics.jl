@@ -30,6 +30,7 @@ include("numerics/cov_update.jl")          # info_update! + CovUpdateCache
 include("numerics/riccati.jl")             # LQR gain/affine sweeps + their adjoint
 include("numerics/first_passage.jl")       # racing diffusions: a change's prior
 include("numerics/changepoint.jl")         # exact changepoint E-step (two-filter)
+include("numerics/mixture.jl")             # exact mixture E-step, on the changepoint's filter
 include("numerics/rqspline.jl")            # monotonic rational-quadratic splines
 
 # Conjugate priors — defined first because model structs reference IWPrior/MNPrior
@@ -109,6 +110,8 @@ include("lds/trial_elbo.jl")
 # At most one change of dynamics per trial: exact EM.
 include("lds/changepoint_timing.jl")
 include("lds/changepoint_lds.jl")
+# One of several LDSs for each whole trial: exact EM, on the changepoint's functions.
+include("lds/mixture_lds.jl")
 
 # Group priors across fits (docs/dev/group-priors/PLAN.md): the exact marginal
 # curvature of one fit, and summaries of its kernel prior's weights.
@@ -129,6 +132,7 @@ export ProbabilisticPCA, SLDS, LinearDynamicalSystem
 export set_boundaries!
 export ChangepointLDS, ChangepointJump, changepoint_lds
 export AbstractChangepointHazard, ChangepointHazard, ChangepointDiffusion
+export MixtureLDS, mixture_lds, MixtureWeights, reorder_states!
 export set_schedule_boundaries!, set_gref_gate!, LQRSwitch
 export AbstractStateModel, AbstractGaussianStateModel, AbstractObservationModel
 export GaussianStateModel, GaussianObservationModel, PoissonObservationModel

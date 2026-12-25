@@ -230,7 +230,7 @@ function test_changepoint_shrinkage()
     d = SSD._ChangepointData(start, y; inp...)
     st = SSD._changepoint_estep(start, d, Returns(nothing))
     raw = deepcopy(st)
-    SSD._shrink_dynamics!(st, start, (; within, inputs))
+    SSD._shrink_dynamics!(st, start.LDSs, (; within, inputs))
     X, r = 1:2, 3:6
     S(name) = sum(getfield(raw, name))
     G = S(:dyn_xx)[r, r]
@@ -259,7 +259,7 @@ function test_changepoint_shrinkage()
     st = deepcopy(raw)
     sufs = [SSD._initialize_td_sufficient_statistics(Float64, l, lens) for l in start.LDSs]
     sws = SSD.SmoothWorkspace(Float64, 2, start.LDSs[1].obs_dim, 2; ux_dim=3, uy_dim=0)
-    SSD._settle_dynamics!(st, settled, (; within, inputs), sufs, sws)
+    SSD._settle_dynamics!(st, settled.LDSs, (; within, inputs), sufs, sws)
     pull = ((1 + within) .* st.dyn_xy[1] .- raw.dyn_xy[1] .- within .* S(:dyn_xy))[r, :]
     W = (G \ pull)' ./ (inputs - within)
     SSD._changepoint_regimes_mstep!(settled, st, sufs, sws)
@@ -269,7 +269,7 @@ function test_changepoint_shrinkage()
     function settle(; kw...)
         st = deepcopy(raw)
         pull = SSD._pool_transitions!(st, 2, (; within, inputs))
-        return SSD._settle_inputs!(st, deepcopy(start), pull, sufs, sws; kw...)
+        return SSD._settle_inputs!(st, deepcopy(start.LDSs), pull, sufs, sws; kw...)
     end
     @test_logs (:warn, r"did not converge") settle(; sweeps=1)
     @test_logs settle()

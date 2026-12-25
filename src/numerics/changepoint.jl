@@ -131,7 +131,7 @@ struct ChangepointCovariances{T<:Real}
     Jo::Matrix{T}
     A::Vector{Matrix{T}}
     tilt::Union{Nothing,Vector{Matrix{T}}}
-    # regime 1, forward
+    # regime 1, forward (`L_filt`, for the branches' integrals: empty without branches)
     P_filt::Vector{Matrix{T}}
     L_filt::Vector{Matrix{T}}
     logdet_obs::Vector{T}
@@ -157,6 +157,9 @@ emission) and first-bin covariance `P1`, for trials of up to `Tmax` bins.
 `D × D` positive semidefinite matrix per regime, multiplies regime `k`'s
 transitions by `exp(−x_{t-1}' tilt[k] x_{t-1} / 2)`: what an uncertain `A_k`
 adds to the expected log-density in a variational E-step.
+
+With one regime there are no branches, and this is the covariance pass of the Kalman
+filter of one linear-Gaussian system, whose means `_filter_first_regime` gives.
 """
 function changepoint_covariances(
     A::AbstractVector{<:AbstractMatrix{T}},
@@ -168,7 +171,7 @@ function changepoint_covariances(
     tilt=nothing,
 ) where {T<:Real}
     K = length(A)
-    K >= 2 || throw(ArgumentError("a changepoint model needs at least two regimes, got $K"))
+    K >= 1 || throw(ArgumentError("the dynamics of at least one regime are needed"))
     length(Q) == K || throw(DimensionMismatch("$K dynamics matrices but $(length(Q)) Q"))
     D = size(P1, 1)
     Jo_ = _symmetrized(Matrix{T}(Jo))
@@ -178,7 +181,8 @@ function changepoint_covariances(
     LQ = [chol_lower(q) for q in Q]
 
     P_filt = Vector{Matrix{T}}(undef, Tmax)
-    L_filt = Vector{Matrix{T}}(undef, Tmax)
+    L_filt = Vector{Matrix{T}}(undef, K > 1 ? Tmax : 0)
+    L = zeros(T, 0, 0)                               # the factor of the last `P_filt`
     logdet_obs = zeros(T, Tmax)
     P_tilt = Vector{Matrix{T}}(undef, tilts === nothing ? 0 : Tmax)
     logdet_tilt = zeros(T, tilts === nothing ? 0 : Tmax)
@@ -188,7 +192,7 @@ function changepoint_covariances(
     for t in 1:Tmax
         if t > 1
             Pa = tilts === nothing ? P_filt[t - 1] : P_tilt[t - 1]
-            La = tilts === nothing ? L_filt[t - 1] : chol_lower(Pa)
+            La = tilts === nothing ? L : chol_lower(Pa)
             AP = As[1] * Pa
             AL = As[1] * La
             P_pred = _symmetrized(AL * AL' .+ Q[1])
@@ -203,9 +207,10 @@ function changepoint_covariances(
             resid[t] = _symmetrized(left * left' .+ noise * noise')
         end
         P_filt[t], logdet_obs[t] = _posterior_covariance(chol_lower(P_pred), Jo_)
-        L_filt[t] = chol_lower(P_filt[t])
+        L = chol_lower(P_filt[t])
+        K > 1 && (L_filt[t] = L)
         if tilts !== nothing
-            P_tilt[t], logdet_tilt[t] = _posterior_covariance(L_filt[t], tilts[1])
+            P_tilt[t], logdet_tilt[t] = _posterior_covariance(L, tilts[1])
         end
     end
 

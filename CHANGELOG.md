@@ -13,8 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   once, to one of the other regimes, where it stays. The regimes share the emission
   and the initial state.
   - The likelihood is exact, at the cost of about `K` Kalman smoothers. `fit!` is
-    EM without random draws or a variational bound: its objective never falls, and
-    its result does not depend on the number of threads. `smooth` returns the
+    EM without random draws or a variational bound: its objective never falls
+    (except with `shrink`, or with kernel priors on both the loading and the dynamics),
+    and its result does not depend on the number of threads. `smooth` returns the
     posterior of each trial's change.
   - The prior over the change is a logistic hazard per bin (`ChangepointHazard`), or
     the first passage of a diffusion to a bound (`ChangepointDiffusion`), whose time
@@ -40,6 +41,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `loglikelihood` is the exact likelihood at the posterior means, and
     `callback(model, iter)` runs at every scored iterate.
 
+- **A mixture of LDSs**: `mixture_lds(emission, state_models; weights, tied_params)`
+  builds a `MixtureLDS`. Every trial belongs to one of `K` states for its whole
+  duration, and inputs `uz`, one vector per trial, can change the odds
+  (`MixtureWeights`).
+  - The likelihood is exact, a sum of `K` Kalman likelihoods. `fit!` is EM without
+    random draws or a variational bound: its objective never falls (with the same
+    exceptions, and that of the step after given `responsibilities`), and its result does
+    not depend on the number of threads. `smooth` returns the posterior of every trial's
+    state, and of its latents under each state and averaged over them.
+  - The states can share any subset of `x0`, `P0`, `A`, `b`, `B`, `Q`, `C`, `d`, `D` and
+    `R`. A tied parameter is equal in every state to the last bit, and its prior is
+    counted once.
+  - `fit!` takes `responsibilities` that replace the posterior of the states in the first
+    M-step, and refuses states that start alike. `state` gives the states of trials where
+    they are known.
+  - Emissions can be constrained or kernel-prior ones, shared by the states or one for
+    each, and the dynamics can have kernel priors. `shrink` pulls the states' dynamics
+    towards each other as it does a changepoint model's.
+  - `reorder_states!` renumbers the states.
 - **Aliases in `tied_params`**: `:observation`, `:dynamics` and `:initial` stand for every
   parameter of a part of the model, and `:B0` for `:x0`, whose regression on the
   initial-state inputs it is.

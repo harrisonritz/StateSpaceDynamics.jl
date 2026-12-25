@@ -93,7 +93,7 @@ end
 # ----------------------------------------------------------------------------
 
 # The emission's parameter names, for `tied_params` (in a switching model, whose regimes
-# share these emissions already; see `shared_emission_slds`).
+# share these emissions already, see `shared_emission_slds`; and in a mixture).
 function _param_group(::StructuredGaussianObservationModel, name::Symbol)
     name in (:C, :d, :D) && return :C
     name === :R && return :R

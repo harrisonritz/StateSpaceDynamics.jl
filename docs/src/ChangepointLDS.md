@@ -94,7 +94,8 @@ of the bins after it. A Gaussian integral joins the two at the change. The exact
 likelihood and the posterior over the change therefore cost about as much as ``K``
 Kalman smoothers, and the cost grows linearly with the length of the trial. Because the
 E-step is exact, EM draws nothing at random, its objective never falls, and its result
-does not depend on the number of threads.
+does not depend on the number of threads. (With `shrink`, and with kernel priors on both
+the loading and the dynamics, the objective can fall: see `fit!`.)
 
 EM can still end in a local optimum. In particular, if a regime explains no trial at
 the start, its probability shrinks at every iteration until no trial changes to it. To

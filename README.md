@@ -109,6 +109,7 @@ Help us maintain a welcoming environment for researchers and developers.
   - [ ] PFLDS
   - [x] Switching Linear Dynamical Systems (SLDS)
   - [x] Changepoint Linear Dynamical Systems
+  - [x] Mixtures of Linear Dynamical Systems
   - [ ] Recurrent Switching Linear Dynamical Systems (rSLDS)
 - [x] Probabilistic PCA (PPCA)
 
