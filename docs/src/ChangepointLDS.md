@@ -34,6 +34,13 @@ The trial changes to regime ``j`` at the transition into bin ``\tau``. The regim
 the emission and the initial state. The prior over ``(\tau, j)`` is one of the two that
 follow, and either can depend on inputs `uz` that differ from trial to trial.
 
+Two more options say when a trial can change at all. Each is a bin, one for all trials or
+one for each. A trial can change at the transitions out of the bins from `onset` to
+`until`: at the earliest from `onset` to `onset + 1`, and at the latest from `until` to
+`until + 1`. By default these are all of its bins. Whatever the prior, a trial that has not
+changed by `until` never does. Pass the same limits to `fit!`, `smooth`, [`elbo`](@ref) and
+`rand`, and those of held-out trials to `fit!` as `onset_test` and `until_test`.
+
 ### A hazard at each bin
 
 If a trial has not changed before bin ``t``, it changes to regime ``j`` at the
@@ -52,14 +59,17 @@ ChangepointHazard
 
 ### The first passage of a diffusion
 
-An accumulator starts at zero at the trial's onset, with the drift
+An accumulator starts at zero at the trial's `onset`, with the drift
 ``v_j = v_{0j} + W_j z`` and unit variance per unit of time. The trial changes when the
 accumulator first reaches the bound ``a_j``. With a positive drift, the time of the
 change has an inverse Gaussian distribution with mean ``a_j / v_j`` and shape
 ``a_j^2``. When a trial can change to several regimes, each has its own accumulator, and
 the first to arrive determines the regime. The probability of a change in each bin is
-the integral of the density of the first arrival over that bin, which is computed by
-Gauss–Legendre quadrature. The inputs must be constant within a trial.
+the integral of the density of the first arrival over that bin. For one accumulator it has
+a closed form. For a race it is computed by Gauss–Legendre quadrature, between points that
+follow each accumulator's distribution, so that it stays accurate for distributions much
+narrower than a bin. An accumulator that arrives after `until` changes nothing. The inputs
+must be constant within a trial.
 
 ```@docs
 ChangepointDiffusion
@@ -92,6 +102,20 @@ avoid this, start each regime from dynamics that describe some part of the data.
 from several starts and keep the fit with the highest log-likelihood. Then check that
 trials do change: `1 .- smooth(cp, y).no_change` is each trial's probability of a
 change.
+
+Each regime has its own input weights ``B``, which only the bins at which the regime is
+on can determine. With inputs that follow the time course of a trial, such as splines of
+time, the second regime has no data for the early ones and the first has none for the
+late ones. Those weights are then arbitrary, a trial whose change comes at another time
+gets a very low likelihood, and the changes stay where the start put them. The option
+`shrink = (; within, inputs)` of `fit!` prevents this. It pulls the regimes' dynamics
+towards each other with strength `within`, and their input weights with strength
+`inputs`, both as multiples of the training data. Each regime's priors keep their
+strength: a regime that has all transitions is fitted as one LDS would be. (The exception
+is a prior on the input weights: with `inputs` above `within` it weighs less.) The weights
+to which they are pulled are solved for together with each regime's ``A``, so the pull does
+not slow EM down. What the regimes are pulled to follows the fit, so the objective can
+then fall. Choose the strengths with held-out trials.
 
 ```@docs
 fit!(cp::ChangepointLDS{T}, y) where {T<:Real}
@@ -132,6 +156,17 @@ parameters' posteriors, the sum over the changes is still exact, and nothing is 
 [`elbo`](@ref) and [`trial_elbos`](@ref) return the bound. [`loglikelihood`](@ref)
 returns the exact likelihood at the posterior means, which can be compared with that of
 other models.
+
+The bound charges every transition for the uncertainty of its regime's parameters, and a
+regime with few transitions has uncertain ones. When the regimes' dynamics are nearly the
+same, as `shrink` makes them, this charge can decide between them against the data: the
+regime with more transitions is the cheaper one, takes more, and the other dies out. A fit
+with `shrink` therefore charges the transitions of all regimes alike, with the uncertainty
+of one LDS fitted to all of them (the model's `charge`). For the same reason the regimes
+together count as one LDS in the update of the hyperparameters that they share, each by its
+share of the transitions. Both apply whenever `shrink` is given, also with strengths of
+zero. The objective of such a fit is then not a bound on the evidence. Compare fits by the
+likelihood of held-out trials.
 
 ## Example
 

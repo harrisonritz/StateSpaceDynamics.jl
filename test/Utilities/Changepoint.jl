@@ -257,6 +257,165 @@ function test_first_passage_logprior()
     @test all(==(-Inf), pair[:, 1])
 end
 
+#= The probabilities sum to one, and are divided correctly between the branches, however
+narrow the distributions of the arrivals are beside a step: with a bound far below the
+diffusion's SD over one step, or one that is reached at a high speed. =#
+function test_first_passage_narrow()
+    total(prior) = sum(exp, prior[1]) + exp(prior[2])
+    for a in exp10.(-6:3), v in (-3.0, -0.2, 0.0, 0.05, 1.0, 40.0)
+        prior = SSD.first_passage_logprior([a], [v], 60)
+        @test total(prior) ≈ 1 atol = 1e-12
+        @test all(isfinite, prior[1]) && isfinite(prior[2])
+    end
+    rng = StableRNG(31)
+    for i in 1:60
+        B = 2 + i % 2
+        a, v = exp10.(-4 .+ 7 .* rand(rng, B)), 20 .* randn(rng, B) .* rand(rng, B) .^ 3
+        if i % 3 == 0                        # narrow, and at nearly the same time
+            a .= 10^(1 + 2rand(rng)) .* (1 .+ 1e-3 .* randn(rng, B))
+            v .= a ./ (30 * rand(rng) + 0.5)
+        end
+        prior = SSD.first_passage_logprior(a, v, 40)
+        @test total(prior) ≈ 1 atol = 1e-10
+        @test !any(isnan, prior[1])
+    end
+    # Diffusions that are alike share every step, also when rounding separates them.
+    for (a, v) in ((2.0, 0.3), (50.0, 7.0), (0.01, -0.5)), ϵ in (0.0, 1e-15, 1e-12, 1e-9)
+        alike = SSD.first_passage_logprior([a, a * (1 + ϵ)], [v, v * (1 - ϵ)], 30)
+        @test total(alike) ≈ 1 atol = 1e-12
+        @test exp.(alike[1][:, 1]) ≈ exp.(alike[1][:, 2]) atol = 1e-7
+        never = first(SSD._log_survival(a, v, 30.0))
+        @test alike[2] ≈ 2 * never rtol = 1e-7
+    end
+    # The race against its integral over `u = log t`, on a fine grid.
+    function race(a, v, j, s)
+        low, high, n = s == 1 ? log(1e-14) : log(s - 1.0), log(float(s)), 400_000
+        h = (high - low) / n
+        return h * sum(1:n) do i
+            t = exp(low + (i - 0.5) * h)
+            others = (SSD._log_survival(a[l], v[l], t)[1] for l in eachindex(a) if l != j)
+            exp(SSD._log_first_passage(a[j], v[j], t) + sum(others)) * t
+        end
+    end
+    cases = [
+        ([0.01, 0.02], [0.5, -1.0], 1),             # both arrive early in the first step
+        ([1e-3, 2.0], [0.0, 1.0], 1),
+        ([300.0, 301.0], [29.9, 30.1], 11),         # both arrive within a small part of one
+        ([3000.0, 3010.0, 3002.0], [299.0, 301.0, 300.2], 11),
+    ]
+    for (a, v, s) in cases
+        logp, _ = SSD.first_passage_logprior(a, v, 12)
+        for j in eachindex(a)
+            @test exp(logp[s, j]) ≈ race(a, v, j, s) rtol = 1e-7 atol = 1e-12
+        end
+    end
+end
+
+# The derivatives in the bounds and the drifts are the slopes of the log probabilities.
+function test_first_passage_derivatives()
+    cases = [
+        ([3.0], [0.4], 1:1, (1, 5, 20)),
+        ([3.0], [-0.4], 1:1, (1, 5, 20)),
+        ([0.02], [0.1], 1:1, (1, 2, 9)),
+        ([80.0], [9.0], 1:1, (6, 9, 13)),
+        ([2.0, 5.0, 3.0], [0.2, 0.6, -0.1], 1:3, (1, 4, 15)),
+        ([2.0, 5.0, 3.0], [0.2, 0.6, -0.1], 2:3, (1, 4, 15)),
+        ([0.02, 0.05], [0.4, -2.0], 1:2, (1, 2)),
+        ([90.0, 91.0], [9.0, 9.05], 1:2, (10, 11)),
+        ([3.0, 3.0], [0.4, 0.4], 1:2, (1, 5, 20)),
+    ]
+    slope(f, x, l) = begin
+        h = 1e-5 * max(abs(x[l]), 1e-2)
+        up, down = copy(x), copy(x)
+        up[l] += h
+        down[l] -= h
+        (f(up) - f(down)) / 2h
+    end
+    for (a, v, branches, steps) in cases
+        function check(value)
+            race = SSD._Race(a, v, branches)
+            value(race)
+            da, dv = copy(race.da), copy(race.dv)
+            for l in branches
+                along_a = slope(x -> value(SSD._Race(x, v, branches)), a, l)
+                along_v = slope(x -> value(SSD._Race(a, x, branches)), v, l)
+                @test da[l] ≈ along_a rtol = 1e-5 atol = 1e-6
+                @test dv[l] ≈ along_v rtol = 1e-5 atol = 1e-6
+            end
+        end
+        for s in steps
+            check(race -> SSD._no_passage!(race, s))
+            for j in branches
+                check(race -> SSD._first_passage_step!(race, j, s))
+            end
+        end
+    end
+end
+
+#= A trial that can change until bin `u` has the prior of a trial that ends at `u + 1`,
+and never changes later. The M-step sees no more of it either. =#
+function test_changepoint_window()
+    rng = StableRNG(17)
+    logistic = ChangepointHazard(2, 1; rate=0.1)
+    logistic.W .= [0.5; -0.8;;]
+    diffusion = ChangepointDiffusion(2, 1; mean=0.12, cv=0.6, dt=0.01)
+    diffusion.W .= [2.0; -1.0;;]
+    for hz in (logistic, diffusion), branch in (0, 3)
+        function prior(z, len, onset; kw...)
+            return SSD._changepoint_logpriors(hz, z, len, branch, onset; kw...)
+        end
+        z = fill(0.7, 1, 20)
+        for (onset, until) in ((1, 9), (4, 9), (6, 6), (1, 1))
+            logp, logp0 = prior(z, 20, onset; until)
+            short, short0 = prior(z[:, 1:(until + 1)], until + 1, onset)
+            @test logp[1:until, :] == short && logp0 == short0
+            @test all(==(-Inf), logp[(until + 1):end, :])
+            @test sum(exp, logp) + exp(logp0) ≈ 1
+            @test any(isfinite, logp[onset, :])
+        end
+        # a last bin that the trial does not reach is no limit
+        @test prior(z, 20, 3; until=19) == prior(z, 20, 3)
+        @test prior(z, 20, 3; until=50) == prior(z, 20, 3)
+        # a trial that ends before its window opens never changes
+        @test prior(z, 20, 25; until=30)[2] == 0
+    end
+
+    N = 60
+    lens = rand(rng, 12:30, N)
+    onset = rand(rng, 1:4, N)
+    until = onset .+ rand(rng, 0:20, N)
+    branch = [n % 4 == 0 ? rand(rng, 2:3) : 0 for n in 1:N]
+    uz = [fill(randn(rng), 1, len) for len in lens]
+    ends = min.(until, lens .- 1)                    # the last row of `w` with any mass
+    for hz in (logistic, diffusion)
+        w, w0 = Matrix{Float64}[], zeros(N)
+        for n in 1:N
+            logp, logp0 = SSD._changepoint_logpriors(
+                hz, uz[n], lens[n], branch[n], onset[n]; until=until[n]
+            )
+            tilted = exp.(logp .+ 2 .* randn(rng, size(logp)))
+            none = exp(logp0)
+            push!(w, tilted ./ (sum(tilted) + none))
+            w0[n] = none / (sum(tilted) + none)
+        end
+        limited, cut = deepcopy(hz), deepcopy(hz)
+        SSD._changepoint_hazard_mstep!(limited, uz, branch, onset, w, w0; until)
+        SSD._changepoint_hazard_mstep!(
+            cut,
+            [z[:, 1:(e + 1)] for (z, e) in zip(uz, ends)],
+            branch,
+            onset,
+            [wn[1:e, :] for (wn, e) in zip(w, ends)],
+            w0,
+        )
+        @test limited.W ≈ cut.W && !isapprox(limited.W, hz.W; rtol=1e-3)
+        # without the limit, the bins after it would count as chances that were not taken
+        free = deepcopy(hz)
+        SSD._changepoint_hazard_mstep!(free, uz, branch, onset, w, w0)
+        @test !isapprox(free.W, cut.W; rtol=1e-2)
+    end
+end
+
 #= The M-step finds the drift-diffusion model of observed times, with trials that
 end before their change. =#
 function test_diffusion_mstep()

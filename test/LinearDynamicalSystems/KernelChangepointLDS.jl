@@ -155,7 +155,8 @@ end
 
 #= The trial's bound against its definition: the expected complete-data log density
 under the parameters' posteriors, integrated over the latents (one dense Gaussian per
-change) and summed over the changes. =#
+change) and summed over the changes. What the parameters' uncertainty costs a transition
+is each regime's own, or, after a fit with `shrink`, one charge for every regime. =#
 function kcp_trial_bound(cp, y, inp, n)
     om, sm1 = cp.LDSs[1].obs_model, cp.LDSs[1].state_model
     k, p = cp.LDSs[1].latent_dim, cp.LDSs[1].obs_dim
@@ -193,7 +194,10 @@ function kcp_trial_bound(cp, y, inp, n)
                 G, o, S = sm.A, sm.b .+ sm.B * u, sm.Q
                 Δ = sm.A_prior === nothing ? zeros(k, k) : sm.A_prior.excess
                 extra = gap(sm.Q_prior, k)
-                if sm.B_prior !== nothing
+                if cp.charge !== nothing
+                    Δ = cp.charge.tilt
+                    extra = cp.charge.noise + dot(u, cp.charge.inputs, u)
+                elseif sm.B_prior !== nothing
                     L = kron(u', Matrix(1.0I, k, k))
                     extra += tr(inv(S) * L * sm.B_prior.cov * L')
                 end
@@ -360,6 +364,244 @@ function test_kernel_changepoint_recovers_the_change()
     @test w.regimes[1].Q == w.regimes[3].Q
     @test emission_posterior(cp).mean ≈ Φ' * C
     @test kernel_unit_steps(cp).steps >= 0
+end
+
+#= Partial pooling (`shrink`) beside a kernel prior on `A`, which it leaves in force. =#
+function test_kernel_changepoint_shrinkage()
+    for jump in (:none, :kick, :reset)
+        rng = MersenneTwister(141)
+        Φ = kcp_basis(rng, 8, 4)
+        options = (; A=true, jump, gauge=:moment, q=3, diffusion=jump === :kick)
+        lens = fill(25, 40)
+        inp = (; kcp_inputs(rng, lens; q=3)..., onset=8)
+        foreach(u -> (u[3, 4:end] .= 0), inp.ux)      # regime 2 never sees this input
+        truth = kcp_model(rng, 2, Φ, 2; options...)
+        _, _, y = rand(rng, truth, lens; inp...)
+        cp = kcp_model(rng, 2, Φ, 2; options...)
+        # Regimes that are practically one do not depend on how much stronger the pull on
+        # the inputs' weights is: it holds no iteration back. (Common weights that follow
+        # the last iteration's `A` give a gap of 0.3 to 3 nats here.)
+        tied = map((1e6, 1e8)) do inputs
+            one_ = deepcopy(cp)
+            fit!(one_, y; inp..., shrink=(; within=1e6, inputs), max_iter=3, progress=false)
+            loglikelihood(one_, y; inp...)
+        end
+        @test tied[1] ≈ tied[2] atol = 0.2
+        sms = [lds.state_model for lds in cp.LDSs]
+        before = copy(sms[1].A_prior.rows.weights)
+        fit!(cp, y; inp..., shrink=(; within=0.5, inputs=1e5), max_iter=20, progress=false)
+        @test all(sm.A_prior isa KernelMNPrior for sm in sms)
+        @test sms[1].A_prior.rows.weights != before    # its weights are fitted
+        @test sms[1].B ≈ sms[2].B rtol = 1e-2
+        @test sms[1].A != sms[2].A
+        @test isfinite(loglikelihood(cp, y; inp...))
+    end
+end
+
+#= With `shrink`, every M-step is one LDS's where the regimes are practically one, or
+where one of them has every transition: the parameters, the hyperparameters, whether or
+not the regimes share them, and what the next E-step charges a transition for the
+parameters' uncertainty. (`_shared_emission_mstep!` of one regime is the LDS's M-step.) =#
+function test_kernel_changepoint_shrinkage_is_one_lds()
+    lens = [fill(14, 4); 9]
+    all_priors = ((; Q=true, A=true, B=true), (; A=true), (; Q=true, B=true))
+    for priors in all_priors, shared in (true, false), limit in (:tied, :one_regime)
+        rng = MersenneTwister(181)
+        Φ = kcp_basis(rng, 8, 4)
+        cp = kcp_model(rng, 2, Φ, 2; priors..., shared, q=2, gauge=:moment)
+        inp = kcp_inputs(rng, lens; q=2)
+        _, _, y = rand(rng, cp, lens; inp...)
+        if limit === :tied
+            within = 1e9
+            for f in (:A, :b, :B, :Q)
+                copyto!(
+                    getproperty(cp.LDSs[2].state_model, f),
+                    getproperty(cp.LDSs[1].state_model, f),
+                )
+            end
+        else
+            within = 0.5
+            cp.hazard.h0 .= -800
+            cp.hazard.h0_mean .= -800
+            cp.hazard.fit = false
+        end
+        shrink = (; within, inputs=within)
+        fit!(cp, y; inp..., shrink, max_iter=1, progress=false)    # starts the priors
+        lds = LinearDynamicalSystem(
+            deepcopy((cp.LDSs[1].state_model, cp.LDSs[1].obs_model))...
+        )
+        d = KCPSSD._ChangepointData(cp, y; inp...)
+        w, w0 = [zeros(len - 1, 1) for len in lens], zeros(length(lens))
+        function keep(n, post, i)
+            w0[n] = post.w0[i]
+            return copyto!(w[n], post.w[:, :, i])
+        end
+        scratch(l) = KCPSSD._initialize_td_sufficient_statistics(Float64, l, lens)
+        sufs, suf = scratch.(cp.LDSs), scratch(lds)
+        sws = KCPSSD.SmoothWorkspace(Float64, 2, 8, 2; ux_dim=2, uy_dim=0)
+        # what the LDS's own posteriors charge a transition
+        function check_charge()
+            sm = lds.state_model
+            (; tilt, noise, inputs) = cp.charge
+            own = sm.A_prior === nothing ? zeros(2, 2) : sm.A_prior.excess
+            @test tilt ≈ own rtol = 1e-5
+            gap = zeros(2)
+            KCPSSD._transition_offsets!(gap, noise, inputs, ones(2, 2))
+            @test gap ≈ KCPSSD._slds_parameter_offsets!(zeros(2), lds, ones(2, 2)) rtol =
+                1e-5
+            @test norm(tilt) + abs(noise) > 1e-3
+        end
+        check_charge()
+        for _ in 1:3
+            st = KCPSSD._changepoint_estep(cp, d, keep)
+            everything = deepcopy(st)
+            everything.dyn_n[1] = sum(st.dyn_n)
+            for name in (:dyn_xx, :dyn_xy, :dyn_yy)
+                copyto!(getfield(everything, name)[1], sum(getfield(st, name)))
+            end
+            KCPSSD._changepoint_sufficient!(suf, everything, 1)
+            KCPSSD._shared_emission_mstep!([lds], [suf], suf, sws)
+            map_ = KCPSSD._shared_emission_gauge([lds], suf)
+            KCPSSD._apply_shared_emission_gauge!([lds], map_)
+            KCPSSD._changepoint_mstep!(cp, st, d, w, w0, sufs, sws; shrink)
+            got, want = cp.LDSs[1].state_model, lds.state_model
+            for f in (:A, :b, :B, :Q)
+                @test getproperty(got, f) ≈ getproperty(want, f) rtol = 1e-5
+            end
+            @test cp.LDSs[1].obs_model.C ≈ lds.obs_model.C rtol = 1e-5
+            function weights(sm)
+                return [
+                    prior.weights for (kernel, fields) in (
+                        (KCPSSD._q_kernel(sm), (:prior,)),
+                        (KCPSSD._a_kernel(sm), (:rows, :cols)),
+                    ) if kernel !== nothing for
+                    prior in (getproperty(kernel, f) for f in fields)
+                ]
+            end
+            @test all(isapprox.(weights(got), weights(want); rtol=1e-3))
+            got.B_prior === nothing ||
+                @test got.B_prior.priors[1].weights ≈ want.B_prior.priors[1].weights rtol =
+                    1e-3
+            check_charge()
+        end
+    end
+end
+
+#= With `shrink` no regime pays more for its parameters' uncertainty than another,
+however few transitions it has. The rest of the model holds with that charge: the
+objective, its independence of the latents' coordinates, and the best model's return. =#
+function test_kernel_changepoint_shrinkage_charges_the_regimes_alike()
+    for shared in (true, false), jump in (:none, :kick)
+        rng = MersenneTwister(191)
+        Φ = kcp_basis(rng, 8, 4)
+        size_ = (; q=2, m0=2, uy=1, uz=1)
+        cp = kcp_model(
+            rng, 3, Φ, 2; Q=true, A=true, B=true, R_prior=true, shared, jump, size_...
+        )
+        lens = [fill(12, 25); 9; 7]
+        inp = (; kcp_inputs(rng, lens; size_...)...)
+        _, _, y = rand(rng, cp, lens; inp...)
+        shrink = (; within=0.3, inputs=3.0)
+        trace = fit!(cp, y; inp..., shrink, max_iter=4, tol=0.0, progress=false)
+        tilts = KCPSSD._changepoint_tilt(cp)
+        @test tilts[1] == tilts[2] == tilts[3]
+        own = [lds.state_model.A_prior.excess for lds in cp.LDSs]
+        @test maximum(tr, own) > 1.1 * minimum(tr, own)     # each regime's would differ
+        @test minimum(eigvals(Symmetric(tilts[1]))) > 0
+        @test elbo(cp, y; inp...) ≈ trace[end] rtol = 1e-9
+        found = trial_elbos(cp, y; inp...)
+        for n in (1, length(lens) - 1, length(lens))
+            @test found[n] ≈ kcp_trial_bound(cp, y[n], inp, n) rtol = 1e-8
+        end
+        # the likelihood at the posterior means has no such charge
+        @test KCPSSD._plugin_changepoint(cp).charge === nothing
+        om = cp.LDSs[1].obs_model
+        loading(om) = KCPSSD._loading_bound(om.posterior, kernel_covariance(om.prior))
+        before = elbo(cp, y; inp...) - loading(om)
+        KCPSSD._apply_changepoint_gauge!(cp, [1.5 0.4; -0.3 0.7])
+        @test elbo(cp, y; inp...) - loading(om) ≈ before rtol = 1e-9
+
+        test_inputs = (; ux0_test=inp.ux0, ux_test=inp.ux, uy_test=inp.uy, uz_test=inp.uz)
+        trace = fit!(
+            cp,
+            y;
+            inp...,
+            shrink,
+            y_test=y,
+            test_inputs...,
+            max_iter=8,
+            tol=-1.0,
+            progress=false,
+            early_stopping=true,
+            patience=8,
+        )
+        @test elbo(cp, y; inp...) ≈ maximum(trace.test) rtol = 1e-8
+        # Without `shrink`, each regime is charged for its own uncertainty again.
+        trace = fit!(cp, y; inp..., max_iter=3, tol=0.0, progress=false)
+        @test cp.charge === nothing
+        tilts = KCPSSD._changepoint_tilt(cp)
+        @test tilts == [lds.state_model.A_prior.excess for lds in cp.LDSs]
+        @test elbo(cp, y; inp...) ≈ trace[end] rtol = 1e-9
+    end
+end
+
+#= Regimes with nearly the same dynamics, and few transitions for the size of `A`: the one
+with fewer keeps its bins. If each regime were charged for its own uncertainty, the larger
+would take them all here within 20 iterations, although the data come from both. =#
+function test_kernel_changepoint_shrinkage_keeps_the_regimes()
+    rng = MersenneTwister(1)
+    k, lens = 8, fill(25, 30)
+    Φ = kcp_basis(rng, 14, 10)
+    cp = kcp_model(rng, 2, Φ, k; Q=true, A=true, gauge=:moment)
+    cp.hazard.h0 .= log(0.03 / 0.97)
+    _, _, y = rand(rng, cp, lens)
+    share() = sum(g -> sum(g[2, :]), smooth(cp, y).γ) / sum(lens)
+    foreach(lds -> (lds.state_model.A .+= 0.02 .* randn(rng, k, k)), cp.LDSs)
+    before = share()
+    @test 0.1 < before < 0.4
+    fit!(cp, y; shrink=(; within=0.5, inputs=50.0), max_iter=40, tol=-1.0, progress=false)
+    @test share() > before
+end
+
+#= The pull leaves the priors their strength: where the regimes are practically one, or
+one of them has every trial, the model is the kernel LDS with the same priors. (Without
+the division by `1 + within`, a regime's transitions count `1 + within` times against its
+priors, and a strong pull is a fit without them.) =#
+function test_kernel_changepoint_shrinkage_keeps_the_priors()
+    lens = fill(12, 4)                                 # few, so that the priors matter
+    kw = (; max_iter=600, tol=-1.0, progress=false)
+    cases = [
+        ("tied", (; within=1e6, inputs=1e6)),
+        ("tied", (; within=1e4, inputs=1e6)),
+        ("one regime", (; within=0.5, inputs=0.5)),
+        ("one regime", (; within=2.0, inputs=50.0)),
+    ]
+    for (name, shrink) in cases, shared in (false, true)
+        rng = MersenneTwister(171)
+        Φ = kcp_basis(rng, 8, 4)
+        cp = kcp_model(rng, 2, Φ, 2; Q=true, A=true, q=2, shared)
+        inp = kcp_inputs(rng, lens; q=2)
+        if name == "tied"                              # changes anywhere, between equals
+            for f in (:A, :b, :B, :Q)
+                copyto!(
+                    getproperty(cp.LDSs[2].state_model, f),
+                    getproperty(cp.LDSs[1].state_model, f),
+                )
+            end
+        else
+            cp.hazard.h0 .= -800
+            cp.hazard.h0_mean .= -800
+            cp.hazard.fit = false
+        end
+        _, _, y = rand(rng, cp, lens; inp...)
+        lds = LinearDynamicalSystem(
+            deepcopy((cp.LDSs[1].state_model, cp.LDSs[1].obs_model))...
+        )
+        fit!(lds, y; inp.ux, kw...)
+        fit!(cp, y; inp..., shrink, kw...)
+        @test loglikelihood(cp, y; inp...) ≈ loglikelihood(lds, y; inp.ux) rtol = 1e-4
+        @test kcp_close(cp.LDSs[1].state_model.Q, lds.state_model.Q; rtol=1e-2)
+    end
 end
 
 function test_kernel_changepoint_options()

@@ -963,9 +963,15 @@ precision `Sxx ⊗ Q⁻¹` (`Sxx = Σ_{t<T} E[x_t x_t']`), `b` and `B` profiled 
 `Syx_c` and `Sxx_c` are `Σ x_{t+1} x_t'` and `Sxx` with `[1; u]` partialled out.
 With `Ã = (A − M) V^{-½}` the prior is that of a kernel-prior loading
 (`vec Ã ~ N(0, I ⊗ U)`), so `q(Ã)` is [`_loading_posterior`](@ref)'s, and `q(A)`
-its image.
+its image. `_mn_posterior`, with the same arguments, returns `q(A)` and leaves `kp` as
+it is.
 """
-function _mn_posterior!(
+function _mn_posterior!(kp::KernelMNPrior, stats...)
+    kp.posterior = _mn_posterior(kp, stats...)
+    return kp.posterior
+end
+
+function _mn_posterior(
     kp::KernelMNPrior{T},
     Qinv::AbstractMatrix{T},
     Syx_c::AbstractMatrix{T},
@@ -978,8 +984,7 @@ function _mn_posterior!(
     rhs = Qinv * (Syx_c .- M * Sxx_c) * root
     sym(X) = Matrix(Symmetric((X .+ X') ./ 2))
     q = _loading_posterior(U, Qinv, rhs, sym(root * Sxx_c * root), sym(root * Sxx * root))
-    kp.posterior = LoadingPosterior{T}(M + q.mean * root, q.left, root * q.right, q.var)
-    return kp.posterior
+    return LoadingPosterior{T}(M + q.mean * root, q.left, root * q.right, q.var)
 end
 
 # Δ_A = E[A'Q⁻¹A] − Â'Q⁻¹Â at the current q(A) and Q.
@@ -1295,9 +1300,15 @@ end
 
 `q(B)` for the transitions' likelihood (precision `Suu_c ⊗ Q⁻¹`, `Suu_c = Σ u u'`
 and `Sru_c = Σ (x_{t+1} − Â x_t) u'`, both with the intercept partialled out)
-and the groups' priors: dense over the free entries.
+and the groups' priors: dense over the free entries. `_input_posterior`, with the same
+arguments, returns its mean and covariance and leaves `kb` as it is.
 """
-function _input_posterior!(
+function _input_posterior!(kb::KernelInputPrior, stats...)
+    kb.mean, kb.cov = _input_posterior(kb, stats...)
+    return kb
+end
+
+function _input_posterior(
     kb::KernelInputPrior{T},
     Qinv::AbstractMatrix{T},
     Suu_c::AbstractMatrix{T},
@@ -1320,9 +1331,7 @@ function _input_posterior!(
     μ[free] = F \ h[free]
     Σ = zeros(T, k * m, k * m)
     Σ[free, free] = Matrix(Symmetric(inv(F)))
-    kb.mean = reshape(μ, k, m)
-    kb.cov = Σ
-    return kb
+    return reshape(μ, k, m), Σ
 end
 
 # E[B_g B_g'] over group g's rows, summed over its columns.

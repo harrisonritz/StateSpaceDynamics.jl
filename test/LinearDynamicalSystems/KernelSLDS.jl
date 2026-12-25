@@ -378,6 +378,61 @@ end
         KSSSD._information_scale(t1) + KSSSD._information_scale(t2)
 end
 
+@testset "pooled targets: regimes that count by their share" begin
+    rng = MersenneTwister(23)
+    r, k = 5, 3
+    prior = ks_prior(2, r)
+    KSSSD._initialize_prior!(prior, Matrix(1.0I, r, r))
+    F = cholesky(Symmetric(KSSSD.kernel_covariance(prior)))
+    spd(n) = (X = randn(rng, n, n + 2); X * X' / n + 0.2I)
+    same(s, t) = all(isapprox.(KSSSD._target_terms(F, s), KSSSD._target_terms(F, t)))
+    # shares are relative to the regimes that hold the prior, each as often as it does
+    @test KSSSD._pooling_weights(nothing, [1, 3]) === nothing
+    @test KSSSD._pooling_weights([0.2, 0.3, 0.5], [1, 3]) ≈ [0.2, 0.5] ./ 0.7
+    @test KSSSD._pooling_weights([0.2, 0.3, 0.5], [1, 3, 3]) ≈ [0.2, 0.5, 0.5] ./ 0.7
+    @test KSSSD._pooling_weights([1.0, 0.0, 0.0], [2, 3]) ≈ [0.5, 0.5]
+    # alike regimes count as one, and so does one regime with everything
+    H = randn(rng, r, k)
+    proj = KSSSD._Projection(:noise_weighted, H)
+    S1, S2, n = spd(k) .* k, spd(k) .* k, fill(Float64(k), 2)
+    alone = KSSSD._pooled_draws([S1], n[1:1], proj)
+    @test same(KSSSD._pooled_draws([S1, S1], n, proj, [0.3, 0.7]), alone)
+    @test same(KSSSD._pooled_draws([S1, S2], n, proj, [1.0, 0.0]), alone)
+    @test KSSSD._pooled_draws([S1, S2], n, proj, [0.3, 0.7]).n ≈ k
+    kq = KernelIWPrior(prior; dof=k + 3)
+    KSSSD._set_loading!(kq, H)
+    Q1, Q2 = spd(k), spd(k)
+    alone = KSSSD._iw_target(kq, KSSSD._symmetric_inverse(Q1))
+    @test same(KSSSD._pooled_iw_target([kq, kq], [Q1, Q1], [0.3, 0.7]), alone)
+    @test same(KSSSD._pooled_iw_target([kq, kq], [Q1, Q2], [1.0, 0.0]), alone)
+    # the mean that the regimes share: a multiple of the identity, or with a basis too
+    r = 4
+    U, V = spd(r), spd(r)
+    stats = map(1:2) do _
+        Sxx = 20 .* spd(r)
+        return (Matrix(1.0I, r, r), (randn(rng, r, r) + I) * Sxx, Sxx, Sxx)
+    end
+    for mean_basis in (nothing, ks_mean_basis(r))
+        function updated(regimes, weights=nothing)
+            rows, cols = ks_prior(3, r), ks_prior(4, r)
+            foreach(p -> KSSSD._initialize_prior!(p, Matrix(1.0I, r, r)), (rows, cols))
+            kps = regime_priors(KernelMNPrior(rows, cols; mean_basis), length(regimes))
+            foreach((kp, j) -> KSSSD._mn_posterior!(kp, stats[j]...), kps, regimes)
+            if length(kps) == 1
+                KSSSD._mn_update_mean!(kps[1], U, V)
+            else
+                Us, Vs = fill(U, length(kps)), fill(V, length(kps))
+                KSSSD._pooled_mn_update_mean!(kps, Us, Vs; weights)
+            end
+            return KSSSD._mn_mean(kps[end])
+        end
+        alone = updated([1])
+        @test updated([1, 1], [0.3, 0.7]) ≈ alone rtol = 1e-8
+        @test updated([1, 2], [1.0, 0.0]) ≈ alone rtol = 1e-8
+        @test !isapprox(updated([1, 2], [0.3, 0.7]), alone; rtol=1e-2)
+    end
+end
+
 @testset "the gauge moves every regime together and keeps the bound" begin
     rng = MersenneTwister(14)
     Φ, C, _, y, _ = ks_switching_data(rng; ntrials=3, tsteps=40)

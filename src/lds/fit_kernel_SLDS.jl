@@ -474,16 +474,16 @@ function _iw_logdet_gap(νq::T, d::Int) where {T<:Real}
     return d * log(νq / 2) - sum(digamma((νq - i + 1) / 2) for i in 1:d)
 end
 
-#= `W[c, e] = tr(Q⁻¹ Cov(B[:, c], B[:, e]))` (`m × m`) under `q(B)`: the expected
-transition log-density at an input `u` loses `½ u'W u` to `B`'s uncertainty. =#
-function _input_precision_spread(kb::KernelInputPrior{T}, Q::AbstractMatrix) where {T<:Real}
-    k, m = size(kb.mean)
+#= `W[c, e] = tr(Q⁻¹ Cov(B[:, c], B[:, e]))` (`m × m`), from the covariance of `vec B`
+under `q(B)`: the expected transition log-density at an input `u` loses `½ u'W u` to
+`B`'s uncertainty. =#
+function _input_precision_spread(cov::AbstractMatrix{T}, Q::AbstractMatrix) where {T<:Real}
+    k = size(Q, 1)
+    m = size(cov, 1) ÷ k
     Qinv = _symmetric_inverse(Matrix{T}(Q))
     W = zeros(T, m, m)
     for e in 1:m, c in 1:m
-        W[c, e] = dot(
-            Qinv, view(kb.cov, ((c - 1) * k + 1):(c * k), ((e - 1) * k + 1):(e * k))
-        )
+        W[c, e] = dot(Qinv, view(cov, ((c - 1) * k + 1):(c * k), ((e - 1) * k + 1):(e * k)))
     end
     return Matrix(Symmetric((W .+ W') ./ 2))
 end
@@ -512,25 +512,47 @@ switching model but the shared-emission one).
 function _slds_parameter_offsets!(
     ll::AbstractVector{T}, lds::LinearDynamicalSystem, ux::Union{Nothing,AbstractMatrix}
 ) where {T<:Real}
-    sm, om = lds.state_model, lds.obs_model
+    _emission_offsets!(ll, lds)
+    sm = lds.state_model
+    sm isa GaussianStateModel || return ll
+    kq, kb = sm.Q_prior, sm.B_prior
+    gap = if kq isa KernelIWPrior && isfinite(kq.posterior_dof)
+        _iw_logdet_gap(T(kq.posterior_dof), lds.latent_dim)
+    else
+        zero(T)
+    end
+    W = if kb isa KernelInputPrior && !isempty(kb.cov)
+        _input_precision_spread(kb.cov, sm.Q)
+    else
+        zeros(T, 0, 0)
+    end
+    return _transition_offsets!(ll, gap, W, ux)
+end
+
+# The part of `_slds_parameter_offsets!` that `q(R)` adds, at every timestep.
+function _emission_offsets!(
+    ll::AbstractVector{T}, lds::LinearDynamicalSystem
+) where {T<:Real}
+    om = lds.obs_model
     rp = hasproperty(om, :R_prior) ? om.R_prior : nothing
     if rp isa KernelIWPrior && isfinite(rp.posterior_dof)
         ll .-= _iw_logdet_gap(T(rp.posterior_dof), lds.obs_dim) / 2
     end
-    sm isa GaussianStateModel || return ll
+    return ll
+end
+
+# The part on every transition: `gap` from `q(Q)` (zero without one) and `W` from `q(B)`
+# (empty without one).
+function _transition_offsets!(
+    ll::AbstractVector{T}, gap::T, W::AbstractMatrix{T}, ux::Union{Nothing,AbstractMatrix}
+) where {T<:Real}
     n = length(ll)
     n >= 2 || return ll
-    kq = sm.Q_prior
-    if kq isa KernelIWPrior && isfinite(kq.posterior_dof)
-        view(ll, 2:n) .-= _iw_logdet_gap(T(kq.posterior_dof), lds.latent_dim) / 2
-    end
-    kb = sm.B_prior
-    if kb isa KernelInputPrior && !isempty(kb.cov) && ux !== nothing && size(ux, 1) > 0
-        W = _input_precision_spread(kb, sm.Q)
-        for t in 2:n
-            u = view(ux, :, t - 1)
-            ll[t] -= dot(u, W, u) / 2
-        end
+    view(ll, 2:n) .-= gap / 2
+    (isempty(W) || ux === nothing) && return ll
+    for t in 2:n
+        u = view(ux, :, t - 1)
+        ll[t] -= dot(u, W, u) / 2
     end
     return ll
 end
@@ -588,53 +610,86 @@ end
 # Pooled hyperparameter updates
 # ----------------------------------------------------------------------------
 
+#= What each regime counts for in the update of hyperparameters that several regimes
+share. By default (`share = nothing`) the regimes' parameters are separate draws from one
+prior, and each counts as one.
+
+That is wrong where the regimes' posteriors rest on the same data, as they do in a
+changepoint fit with `shrink`: the draws are then nearly one draw, and a regime with few
+transitions of its own has a posterior that only repeats the others' with less evidence.
+There each regime counts by its `share` of the transitions, relative to the regimes that
+hold the hyperparameters with it (`regimes`, the holder of each term; a regime may hold
+them more than once). Together they then count as one LDS does. =#
+_pooling_weights(::Nothing, regimes) = nothing
+function _pooling_weights(share::AbstractVector{T}, regimes) where {T<:Real}
+    holders = unique(regimes)
+    total = sum(share[holders])
+    total > 0 || return fill(inv(T(length(holders))), length(regimes))
+    return share[regimes] ./ total
+end
+
+# The entries of `share` for some of the regimes.
+_shares_of(::Nothing, regimes) = nothing
+_shares_of(share::AbstractVector, regimes) = share[regimes]
+
+# The sum of `xs`, weighted, and the sum of the weights.
+_weighted_sum(xs, ::Nothing) = sum(xs), length(xs)
+_weighted_sum(xs, weights::AbstractVector) = sum(weights .* xs), sum(weights)
+
 #= Targets of several regimes' posteriors for one shared `KernelPrior`, seen
 through one projection (the loading is shared and pooled priors agree on their
 options, so the projections agree): `n` draws each of second moments `S_j` are
 `Σ n_j` draws of their weighted mean; inverse-Wishart terms with `E[Σ_j⁻¹] = P_j`
 and one `ν` sum to the term of `nν` and `P = c Σ P_j / (nν − d − 1)`,
-`c = ν − d − 1`, which has the same value, slope and curvature. =#
-function _pooled_draws(moments::AbstractVector, counts::AbstractVector, proj)
-    total = sum(counts)
-    S = sum(moments) ./ total
+`c = ν − d − 1`, which has the same value, slope and curvature. With `weights`
+(`_pooling_weights`) each regime's term is multiplied by its weight, and `n` is the
+sum of the weights. =#
+function _pooled_draws(
+    moments::AbstractVector, counts::AbstractVector, proj, weights=nothing
+)
+    total = first(_weighted_sum(counts, weights))
+    S = first(_weighted_sum(moments, weights)) ./ total
     return _Draws(Matrix(Symmetric((S .+ S') ./ 2)), total, proj)
 end
 
-function _pooled_iw_target(kqs::AbstractVector, Qs::AbstractVector)
+function _pooled_iw_target(kqs::AbstractVector, Qs::AbstractVector, weights=nothing)
     kq = kqs[1]
     T = eltype(Qs[1])
-    n = length(kqs)
     d = _iw_dim(kq)
     ν = kq.dof
     c = ν - d - 1
-    P = c .* sum(_symmetric_inverse(Matrix{T}(Q)) for Q in Qs) ./ (n * ν - d - 1)
+    precisions, n = _weighted_sum([_symmetric_inverse(Matrix{T}(Q)) for Q in Qs], weights)
+    P = c .* precisions ./ (n * ν - d - 1)
     P = Matrix(Symmetric((P .+ P') ./ 2))
     _is_projected(kq) || return _IWMean(P, n * ν)
     return _IWMean(P, n * ν, _Projection(kq.projection, kq.loading))
 end
 
 """
-    _slds_q_weights!(ldss)
+    _slds_q_weights!(ldss; share=nothing)
 
 Move the weights of every regime's [`KernelIWPrior`](@ref) on `Q` (fitted
 regimes only), given the posteriors just set: a prior one regime holds alone as
 the LDS does ([`_kernel_iw_update_weights!`](@ref)), a shared one once, to the
-pooled target of the regimes that hold it.
+pooled target of the regimes that hold it (each counted by its `share` of the
+transitions, if given; `_pooling_weights`).
 """
-function _slds_q_weights!(ldss)
-    qs = [(lds, _q_kernel(lds.state_model)) for lds in ldss]
-    qs = [(lds, kq) for (lds, kq) in qs if kq !== nothing && lds.fit_bool[4]]
-    for (_, idx) in _identity_groups([kq.prior for (_, kq) in qs])
-        lds1, kq1 = qs[idx[1]]
+function _slds_q_weights!(ldss; share=nothing)
+    qs = [(k, lds, _q_kernel(lds.state_model)) for (k, lds) in enumerate(ldss)]
+    qs = [(k, lds, kq) for (k, lds, kq) in qs if kq !== nothing && lds.fit_bool[4]]
+    for (_, idx) in _identity_groups([kq.prior for (_, _, kq) in qs])
+        _, lds1, kq1 = qs[idx[1]]
         if length(idx) == 1
             _kernel_iw_update_weights!(kq1, lds1.state_model.Q)
         else
             target = _pooled_iw_target(
-                [qs[i][2] for i in idx], [qs[i][1].state_model.Q for i in idx]
+                [qs[i][3] for i in idx],
+                [qs[i][2].state_model.Q for i in idx],
+                _pooling_weights(share, [qs[i][1] for i in idx]),
             )
             _kernel_iw_update_weights!(kq1, lds1.state_model.Q, target)
             for i in idx[2:end]
-                qs[i][2].iteration += 1
+                qs[i][3].iteration += 1
             end
         end
     end
@@ -642,14 +697,19 @@ function _slds_q_weights!(ldss)
 end
 
 """
-    _pooled_mn_update_mean!(kps, Us, Vs; sweeps=20)
+    _pooled_mn_update_mean!(kps, Us, Vs; weights=nothing, sweeps=20)
 
 [`_mn_update_mean!`](@ref) for regimes that share the prior's mean (`m` and the
 mean basis): `m` and the one `q(β)` from every regime's `q(A_k)`, the
-generalized least squares summed over the regimes, then `q(λ)`, `μ` and `τ`.
+generalized least squares summed over the regimes (with their `weights`, if
+given), then `q(λ)`, `μ` and `τ`.
 """
 function _pooled_mn_update_mean!(
-    kps::AbstractVector, Us::AbstractVector, Vs::AbstractVector; sweeps::Int=20
+    kps::AbstractVector,
+    Us::AbstractVector,
+    Vs::AbstractVector;
+    weights=nothing,
+    sweeps::Int=20,
 )
     kp1 = kps[1]
     T = typeof(kp1.m)
@@ -660,9 +720,9 @@ function _pooled_mn_update_mean!(
     identity = kp1.mean === :identity
     if mb === nothing
         if identity
-            m =
-                sum(tr(Ui * Â * Vi) for (Ui, Â, Vi) in zip(Uis, Âs, Vis)) /
-                sum(tr(Ui * Vi) for (Ui, Vi) in zip(Uis, Vis))
+            h = [tr(Ui * Â * Vi) for (Ui, Â, Vi) in zip(Uis, Âs, Vis)]
+            g = [tr(Ui * Vi) for (Ui, Vi) in zip(Uis, Vis)]
+            m = first(_weighted_sum(h, weights)) / first(_weighted_sum(g, weights))
             isfinite(m) && foreach(kp -> (kp.m = m), kps)
         end
         return kps
@@ -671,13 +731,14 @@ function _pooled_mn_update_mean!(
     P = _mean_count(mb)
     Gβ, hβ, g0β = zeros(T, P, P), zeros(T, P), zeros(T, P)
     g0, h0 = zero(T), zero(T)
-    for (kp, Ui, Vi, Â) in zip(kps, Uis, Vis, Âs)
+    for (j, (kp, Ui, Vi, Â)) in enumerate(zip(kps, Uis, Vis, Âs))
         a, b = _mean_columns(kp)
-        Gβ .+= S' * ((a' * Ui * a) .* (b' * Vi * b)) * S
-        hβ .+= S' * vec(sum((Ui * Â * Vi * b) .* a; dims=1))
-        g0β .+= S' * vec(sum((Ui * Vi * b) .* a; dims=1))
-        g0 += tr(Ui * Vi)
-        h0 += tr(Ui * Â * Vi)
+        w = weights === nothing ? one(T) : weights[j]
+        Gβ .+= w .* (S' * ((a' * Ui * a) .* (b' * Vi * b)) * S)
+        hβ .+= w .* (S' * vec(sum((Ui * Â * Vi * b) .* a; dims=1)))
+        g0β .+= w .* (S' * vec(sum((Ui * Vi * b) .* a; dims=1)))
+        g0 += w * tr(Ui * Vi)
+        h0 += w * tr(Ui * Â * Vi)
     end
     sym(X) = Matrix(Symmetric((X .+ X') ./ 2))
     for _ in 1:sweeps
@@ -702,7 +763,7 @@ function _pooled_mn_update_mean!(
 end
 
 """
-    _slds_mn_update_hyper!(kps; update_trees=nothing, max_iter=nothing)
+    _slds_mn_update_hyper!(kps; update_trees=nothing, max_iter=nothing, share=nothing)
 
 [`_mn_update_hyper!`](@ref) over the regimes' [`KernelMNPrior`](@ref)s `kps`,
 with the hyperparameters they share pooled: the mean of each set of regimes that
@@ -711,9 +772,14 @@ receiver prior given the column covariances (each shared one to the pooled row
 moments of the regimes holding it), then every sender prior given the new row
 covariances. One prior alone is exactly the LDS's update. `update_trees` and
 `max_iter` (`nothing`: each prior's own counter and `weight_iters`) are as there.
+With `share` (of the transitions, one per regime of `kps`) each regime counts by it
+in what it shares (`_pooling_weights`), rather than as one.
 """
 function _slds_mn_update_hyper!(
-    kps::AbstractVector; update_trees::Union{Nothing,Bool}=nothing, max_iter=nothing
+    kps::AbstractVector;
+    update_trees::Union{Nothing,Bool}=nothing,
+    max_iter=nothing,
+    share=nothing,
 )
     trees(kp) = update_trees === nothing ? kp.iteration % kp.tree_every == 0 : update_trees
     iters(kp) = max_iter === nothing ? kp.weight_iters : max_iter
@@ -729,7 +795,10 @@ function _slds_mn_update_hyper!(
             _mn_update_mean!(kp, covs[idx[1]]...)
         else
             _pooled_mn_update_mean!(
-                kps[idx], [covs[i][1] for i in idx], [covs[i][2] for i in idx]
+                kps[idx],
+                [covs[i][1] for i in idx],
+                [covs[i][2] for i in idx];
+                weights=_pooling_weights(share, idx),
             )
         end
     end
@@ -747,6 +816,7 @@ function _slds_mn_update_hyper!(
                 [_mn_row_moment(kps[i], covs[i][2]) for i in idx],
                 fill(T(k), length(idx)),
                 pu,
+                _pooling_weights(share, idx),
             )
         end
         _fit_kernel_weights!(rows, target; options...)
@@ -766,6 +836,7 @@ function _slds_mn_update_hyper!(
                 [_mn_col_moment(kps[i], Us[i]) for i in idx],
                 fill(T(k), length(idx)),
                 pv,
+                _pooling_weights(share, idx),
             )
         end
         _fit_kernel_weights!(cols, target; options...)
@@ -774,15 +845,19 @@ function _slds_mn_update_hyper!(
 end
 
 """
-    _slds_input_update_hyper!(kbs; update_trees=nothing, max_iter=nothing)
+    _slds_input_update_hyper!(kbs; update_trees=nothing, max_iter=nothing, share=nothing)
 
 [`_input_update_hyper!`](@ref) over the regimes' [`KernelInputPrior`](@ref)s:
 each input group's prior from its columns as draws, a prior that several
-regimes' groups hold from all their columns pooled. One prior alone is exactly
-the LDS's update.
+regimes' groups hold from all their columns pooled (each regime counted by its
+`share` of the transitions, if given; `_pooling_weights`). One prior alone is
+exactly the LDS's update.
 """
 function _slds_input_update_hyper!(
-    kbs::AbstractVector; update_trees::Union{Nothing,Bool}=nothing, max_iter=nothing
+    kbs::AbstractVector;
+    update_trees::Union{Nothing,Bool}=nothing,
+    max_iter=nothing,
+    share=nothing,
 )
     trees(kb) = update_trees === nothing ? kb.iteration % kb.tree_every == 0 : update_trees
     iters(kb) = max_iter === nothing ? kb.weight_iters : max_iter
@@ -791,6 +866,7 @@ function _slds_input_update_hyper!(
         return _input_update_hyper!(kb; update_trees=trees(kb), max_iter=iters(kb))
     end
     pairs = [(kb, g) for kb in kbs for g in eachindex(kb.priors)]
+    holder = [j for (j, kb) in enumerate(kbs) for _ in eachindex(kb.priors)]
     for (prior, idx) in _identity_groups([kb.priors[g] for (kb, g) in pairs])
         kb1, g1 = pairs[idx[1]]
         T = eltype(kb1.mean)
@@ -806,6 +882,7 @@ function _slds_input_update_hyper!(
                 [_input_moment(pairs[i][1], pairs[i][2]) for i in idx],
                 [T(length(pairs[i][1].groups[pairs[i][2]])) for i in idx],
                 proj,
+                _pooling_weights(share, holder[idx]),
             )
         end
         _fit_kernel_weights!(prior, target; options...)
@@ -838,7 +915,7 @@ _a_links(ka::KernelMNPrior) = (ka.rows, ka.cols)
 _b_links(kb::KernelInputPrior) = kb.priors
 
 """
-    _start_shared_emission_priors!(ldss, sufs, suf_all)
+    _start_shared_emission_priors!(ldss, sufs, suf_all; share=nothing)
 
 `_start_covariance_priors!` (with `fit=true`) for the regimes `ldss` of a model that
 share their emission, after an E-step, from each regime's weighted statistics `sufs`
@@ -849,10 +926,14 @@ regime's `KernelInputPrior` on `B` and `KernelMNPrior` on `A`, each set of regim
 linked by shared hyperparameters alternating `start_rounds` times between their
 posteriors and the pooled weights (unless every prior of the set is fitted),
 then the first posteriors. A regime alone is the LDS's start. Projected priors
-follow the current loading first.
+follow the current loading first. `share` weights the regimes in what they share, as in
+the M-step ([`_shared_emission_mstep!`](@ref)).
 """
 function _start_shared_emission_priors!(
-    ldss::AbstractVector, sufs::AbstractVector, suf_all::SufficientStatistics{T}
+    ldss::AbstractVector,
+    sufs::AbstractVector,
+    suf_all::SufficientStatistics{T};
+    share=nothing,
 ) where {T<:Real}
     om = ldss[1].obs_model
     projected = !_latent_coordinates(om)
@@ -878,7 +959,12 @@ function _start_shared_emission_priors!(
         end
         if !prior.initialized
             group = [qs[i][2] for i in idx]
-            target = _pooled_iw_target(group, [ldss[qs[i][1]].state_model.Q for i in idx])
+            regimes = [qs[i][1] for i in idx]
+            target = _pooled_iw_target(
+                group,
+                [ldss[k].state_model.Q for k in regimes],
+                _pooling_weights(share, regimes),
+            )
             _fit_kernel_weights!(prior, target; max_iter=5000, rounds=group[1].start_rounds)
         end
     end
@@ -895,7 +981,7 @@ function _start_shared_emission_priors!(
             k, kb = members[1]
             _input_start!(kb, ldss[k], sufs[k])
         else
-            _pooled_input_start!(members, ldss, sufs)
+            _pooled_input_start!(members, ldss, sufs; share)
         end
         for (k, kb) in members
             copyto!(ldss[k].state_model.B, kb.mean)
@@ -914,7 +1000,7 @@ function _start_shared_emission_priors!(
             sm = ldss[k].state_model
             _mn_start!(ka, sm.A, _symmetric_inverse(sm.Q), stats[1]...)
         else
-            _pooled_mn_start!(members, ldss, stats)
+            _pooled_mn_start!(members, ldss, stats; share)
         end
         for (k, ka) in members
             copyto!(ldss[k].state_model.A, ka.posterior.mean)
@@ -927,7 +1013,7 @@ function _start_shared_emission_priors!(
     return nothing
 end
 
-# A's transition statistics for the start, given q(B) where there is one.
+# A's transition statistics, given q(B) where there is one.
 function _dynamics_start_statistics(lds, suf)
     kb = _b_kernel(lds.state_model)
     kb === nothing && return _transition_statistics(lds, suf)
@@ -935,8 +1021,9 @@ function _dynamics_start_statistics(lds, suf)
 end
 
 # `_input_start!` over regimes linked by shared input-group priors.
-function _pooled_input_start!(members, ldss, sufs)
+function _pooled_input_start!(members, ldss, sufs; share=nothing)
     kbs = [kb for (_, kb) in members]
+    share = _shares_of(share, first.(members))
     Qinvs = [_symmetric_inverse(ldss[k].state_model.Q) for (k, _) in members]
     stats = [
         _input_statistics(ldss[k], sufs[k], Matrix(ldss[k].state_model.A)) for
@@ -957,17 +1044,17 @@ function _pooled_input_start!(members, ldss, sufs)
                     max(sum(abs2, B) / max(length(B), 1), eps(eltype(B))) * eltype(B)(1e-2)
                 Matrix(Symmetric(Bg * Bg' ./ length(kb.groups[g]))) + floor * I
             end
-            j1 = pairs[idx[1]][1]
+            holders = [pairs[i][1] for i in idx]
+            total, count = _weighted_sum(moments, _pooling_weights(share, holders))
             _initialize_prior!(
-                prior,
-                _unproject(sum(moments) ./ length(moments), _input_projection(kbs[j1])),
+                prior, _unproject(total ./ count, _input_projection(kbs[holders[1]]))
             )
         end
         for _ in 1:(kbs[1].start_rounds)
             for (j, kb) in enumerate(kbs)
                 _input_posterior!(kb, Qinvs[j], stats[j]...)
             end
-            _slds_input_update_hyper!(kbs; update_trees=true, max_iter=500)
+            _slds_input_update_hyper!(kbs; update_trees=true, max_iter=500, share)
         end
     end
     for (j, kb) in enumerate(kbs)
@@ -977,15 +1064,17 @@ function _pooled_input_start!(members, ldss, sufs)
 end
 
 # `_mn_start!` over regimes linked by shared receiver or sender priors.
-function _pooled_mn_start!(members, ldss, stats)
+function _pooled_mn_start!(members, ldss, stats; share=nothing)
     kps = [ka for (_, ka) in members]
+    share = _shares_of(share, first.(members))
     As = [Matrix(ldss[k].state_model.A) for (k, _) in members]
     Qinvs = [_symmetric_inverse(ldss[k].state_model.Q) for (k, _) in members]
     if !all(kp -> kp.rows.initialized && kp.cols.initialized, kps)
         k = size(As[1], 1)
         for (_, idx) in _identity_groups([(kp.rows, kp.cols) for kp in kps])
             kps[idx[1]].mean === :identity || continue
-            m = sum(tr(As[i]) for i in idx) / (k * length(idx))
+            traces, count = _weighted_sum(tr.(As[idx]), _pooling_weights(share, idx))
+            m = traces / (k * count)
             foreach(i -> (kps[i].m = m), idx)
         end
         for (cols, idx) in _identity_groups([kp.cols for kp in kps])
@@ -1000,13 +1089,14 @@ function _pooled_mn_start!(members, ldss, stats)
                 floor = max(sum(abs2, A) / k, eps(eltype(A))) * eltype(A)(1e-2) / k
                 Matrix(Symmetric(Ac * Ac' ./ k)) + floor * I
             end
-            _initialize_prior!(rows, _unproject(sum(moments) ./ length(moments), pu))
+            total, count = _weighted_sum(moments, _pooling_weights(share, idx))
+            _initialize_prior!(rows, _unproject(total ./ count, pu))
         end
         for _ in 1:(kps[1].start_rounds)
             for (j, kp) in enumerate(kps)
                 _mn_posterior!(kp, Qinvs[j], stats[j]...)
             end
-            _slds_mn_update_hyper!(kps; update_trees=true, max_iter=500)
+            _slds_mn_update_hyper!(kps; update_trees=true, max_iter=500, share)
         end
     end
     for (j, kp) in enumerate(kps)
@@ -1171,11 +1261,14 @@ end
 # ----------------------------------------------------------------------------
 
 """
-    _shared_emission_mstep!(ldss, sufs, suf_all, sws; held=falses(length(ldss)))
+    _shared_emission_mstep!(ldss, sufs, suf_all, sws; held=falses(length(ldss)),
+                            share=nothing)
 
 The parameters of the regimes `ldss`, which share their emission, given the
 E-step's statistics (the caller updates the prior over the regimes' path). A
-regime that `held` marks keeps its dynamics:
+regime that `held` marks keeps its dynamics. In the update of hyperparameters that
+regimes share, each regime counts as one, or by its `share` of the transitions
+(`_pooling_weights`):
 
 1. the shared initial state from the unweighted statistics, copied into every
    regime;
@@ -1195,6 +1288,7 @@ function _shared_emission_mstep!(
     suf_all::SufficientStatistics{T},
     sws::SmoothWorkspace{T};
     held::AbstractVector{Bool}=falses(length(ldss)),
+    share::Union{Nothing,AbstractVector{T}}=nothing,
 ) where {T<:Real}
     lds1 = ldss[1]
     om = lds1.obs_model
@@ -1212,25 +1306,30 @@ function _shared_emission_mstep!(
     for k in 1:K
         held[k] || update_A_b!(ldss[k], sufs[k], sws; hyper=false)
     end
-    fitted_a = [lds for lds in ldss if lds.fit_bool[3]]
-    kbs = [kb for kb in (_b_kernel(lds.state_model) for lds in fitted_a) if kb !== nothing]
-    if !isempty(kbs)
-        foreach(kb -> (kb.iteration += 1), kbs)
-        _slds_input_update_hyper!(kbs)
+    # the regimes whose `[A b B]` is fitted, and their priors of one kind
+    function fitted(kernel)
+        return [
+            (k, kernel(ldss[k].state_model)) for
+            k in 1:K if ldss[k].fit_bool[3] && kernel(ldss[k].state_model) !== nothing
+        ]
     end
-    kas = [ka for ka in (_a_kernel(lds.state_model) for lds in fitted_a) if ka !== nothing]
-    if !isempty(kas)
-        foreach(ka -> (ka.iteration += 1), kas)
-        _slds_mn_update_hyper!(kas)
+    with_b = fitted(_b_kernel)
+    if !isempty(with_b)
+        foreach(((_, kb),) -> (kb.iteration += 1), with_b)
+        _slds_input_update_hyper!(last.(with_b); share=_shares_of(share, first.(with_b)))
     end
-    for lds in fitted_a
-        ka = _a_kernel(lds.state_model)
-        ka === nothing || _mn_refresh_excess!(ka, lds.state_model.Q)
+    with_a = fitted(_a_kernel)
+    if !isempty(with_a)
+        foreach(((_, ka),) -> (ka.iteration += 1), with_a)
+        _slds_mn_update_hyper!(last.(with_a); share=_shares_of(share, first.(with_a)))
+    end
+    for (k, ka) in with_a
+        _mn_refresh_excess!(ka, ldss[k].state_model.Q)
     end
     for k in 1:K
         held[k] || update_Q!(ldss[k], sufs[k], sws; hyper=false)
     end
-    _slds_q_weights!(ldss)
+    _slds_q_weights!(ldss; share)
     # 3. The shared emission.
     sms = [lds.state_model for lds in ldss]
     lds1.fit_bool[5] && _update_loading!(lds1, suf_all, sms)

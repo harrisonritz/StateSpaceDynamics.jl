@@ -6,15 +6,19 @@ The E-step needs only each trial's log prior over the change. A new kind of prio
 therefore a subtype of `AbstractChangepointHazard` with a field `W`
 (`branches × inputs`) and these methods:
 
-    _changepoint_logpriors(hz, uz, tsteps, branch, onset) -> (logp, logp0)
+    _changepoint_logpriors(hz, uz, tsteps, branch, onset; until) -> (logp, logp0)
                                      one trial's log prior, over the changes and of none
-    _changepoint_hazard_mstep!(hz, uz, branch, onset, w, w0)
+    _changepoint_hazard_mstep!(hz, uz, branch, onset, w, w0; until)
                                      update its parameters from the changes' posterior
     _hazard_logprior(hz)             the log density of its parameters' own priors
     _validate_hazard(hz, branches)   check its sizes and values
-    _validate_hazard_inputs(hz, uz, tsteps, onset)
+    _validate_hazard_inputs(hz, uz, tsteps, onset, until)
                                      check the inputs (by default, accept any)
     _reorder_branches!(hz, order)    renumber its branches
+
+A trial can change only at the transitions out of the bins from its `onset` to its
+`until` (`_change_window`). Both are per trial, or `nothing` where the trials' own first
+and last bins are the only limits.
 
 `ChangepointHazard` is a logistic hazard per bin; `ChangepointDiffusion` is the
 first passage of a diffusion to a bound (an inverse Gaussian time).
@@ -32,6 +36,12 @@ _branch_of(branch::Nothing, n::Int) = 0
 _branch_of(branch::AbstractVector{Int}, n::Int) = branch[n]
 _onset_of(onset::Nothing, n::Int) = 1
 _onset_of(onset::AbstractVector{Int}, n::Int) = onset[n]
+_until_of(until::Nothing, n::Int) = nothing
+_until_of(until::AbstractVector{Int}, n::Int) = until[n]
+
+# The bins out of which a trial with `steps` transitions can change.
+_change_window(onset::Int, ::Nothing, steps::Int) = onset:steps
+_change_window(onset::Int, until::Int, steps::Int) = onset:min(until, steps)
 
 # The branches to which a trial can change: all of them, or the one that is known. A
 # known `branch` is given as its regime, `2` to `K`, and an unknown one as `0`.
@@ -47,7 +57,7 @@ function _validate_hazard_sizes(hz::AbstractChangepointHazard, B::Int, vectors)
     return nothing
 end
 
-_validate_hazard_inputs(::AbstractChangepointHazard, uz, tsteps, onset) = nothing
+_validate_hazard_inputs(::AbstractChangepointHazard, uz, tsteps, onset, until) = nothing
 
 # ----------------------------------------------------------------------------
 # A logistic hazard
@@ -108,14 +118,19 @@ function _reorder_branches!(hz::ChangepointHazard, order::AbstractVector{Int})
 end
 
 #= One trial's log prior over the change, `(T − 1) × B`, and the log prior of no
-change. A known branch excludes the other branches, and no trial can change before its
-onset. =#
+change. A known branch excludes the other branches, and the hazard is zero before the
+trial's onset and after its last possible change. =#
 function _changepoint_logpriors(
-    hz::ChangepointHazard{T}, uz::AbstractMatrix{T}, tsteps::Int, branch::Int, onset::Int
+    hz::ChangepointHazard{T},
+    uz::AbstractMatrix{T},
+    tsteps::Int,
+    branch::Int,
+    onset::Int;
+    until::Union{Nothing,Int}=nothing,
 ) where {T<:Real}
     steps, B = tsteps - 1, length(hz.h0)
     η = fill(T(-Inf), steps, B)
-    from = onset:steps
+    from = _change_window(onset, until, steps)
     for j in _open_branches(branch, B)
         η[from, j] .= hz.h0[j]
         size(hz.W, 2) > 0 && (η[from, j] .+= view(uz, :, from)' * view(hz.W, j, :))
@@ -125,8 +140,9 @@ end
 
 #= The hazard's objective and, with `curvature = true`, its gradient and negative
 Hessian. The objective is `Σ_n Σ_t [Σ_j w[t, j] η_j − r_t log(1 + Σ exp η)]` minus the
-ridge penalty, where `r_t` is the posterior probability of no change before `t`. Each
-column of `θ` is one branch's `[h0; W]`. =#
+ridge penalty, where `r_t` is the posterior probability of no change before `t`. Its
+bins `t` are those at which the trial can change. Each column of `θ` is one branch's
+`[h0; W]`. =#
 function _hazard_objective(
     hz::ChangepointHazard{T},
     θ::AbstractMatrix{T},
@@ -135,6 +151,7 @@ function _hazard_objective(
     onset,
     w,
     w0;
+    until=nothing,
     curvature::Bool=false,
 ) where {T<:Real}
     q, B = size(θ)
@@ -145,7 +162,7 @@ function _hazard_objective(
     H = curvature ? Matrix{T}(I, q * B, q * B) .* hz.ridge : zeros(T, 0, 0)
     block(j) = ((j - 1) * q + 1):(j * q)
     for n in eachindex(w)
-        from = _onset_of(onset, n):size(w[n], 1)
+        from = _change_window(_onset_of(onset, n), _until_of(until, n), size(w[n], 1))
         isempty(from) && continue
         wn, steps = view(w[n], from, :), length(from)
         branches = _open_branches(_branch_of(branch, n), B)
@@ -182,11 +199,11 @@ function _hazard_objective(
 end
 
 """
-    _changepoint_hazard_mstep!(hazard, uz, branch, onset, w, w0)
+    _changepoint_hazard_mstep!(hazard, uz, branch, onset, w, w0; until=nothing)
 
 The M-step of the prior over the change, from the posterior of each trial's change
 (`w[n]`, `(T − 1) × B`, and the probability `w0[n]` of no change), with each trial's
-known `branch` and `onset` (or `nothing`). It never lowers the objective.
+known `branch`, `onset` and `until` (or `nothing`). It never lowers the objective.
 
 For a [`ChangepointHazard`](@ref) it is a ridge-penalized multinomial logistic
 regression of the change on `[1; uz]`, a strictly concave problem that is solved by
@@ -201,20 +218,21 @@ function _changepoint_hazard_mstep!(
     onset,
     w,
     w0;
+    until=nothing,
     max_iter::Int=25,
 ) where {T<:Real}
     hz.fit || return hz
+    objective(θ; kw...) = _hazard_objective(hz, θ, uz, branch, onset, w, w0; until, kw...)
     θ = Matrix{T}(vcat(hz.h0', hz.W'))
     for _ in 1:max_iter
-        value, grad, H = _hazard_objective(hz, θ, uz, branch, onset, w, w0; curvature=true)
+        value, grad, H = objective(θ; curvature=true)
         step = reshape(cholesky(Symmetric(H)) \ vec(grad), size(θ))
         gain = dot(grad, step)
         gain > 1e-10 * (1 + abs(value)) || break
         scale, moved = one(T), false
         for _ in 1:30
             proposal = θ .+ scale .* step
-            if first(_hazard_objective(hz, proposal, uz, branch, onset, w, w0)) >=
-                value + scale * gain / 10^4
+            if first(objective(proposal)) >= value + scale * gain / 10^4
                 θ, moved = proposal, true
                 break
             end
@@ -241,14 +259,15 @@ reaches a bound. From the trial's onset, a Brownian motion with drift
 changes when it first reaches the bound `a`. With a positive drift the time of the
 change is inverse Gaussian, with mean `a / v` and shape `a²`; with a drift of zero or
 less the bound may never be reached. Either way, a trial that ends before its
-accumulator reaches the bound does not change.
+accumulator reaches the bound does not change, and with an `until` neither does one
+whose accumulator arrives after it.
 
 With several branches, each has its own accumulator, bound and drift. They race, and
 the trial changes to the branch whose accumulator arrives first. With a known
 `branch` only that accumulator runs.
 
-The inputs set the drift, so each must be **constant within a trial** (from the onset
-on): with a drift that changes over time, the time to the bound has no closed form.
+The inputs set the drift, so each must be **constant within a trial** (while it can
+change): with a drift that changes over time, the time to the bound has no closed form.
 
 # Keywords
 - `mean`, `cv`: the mean and the coefficient of variation of the time to the bound at
@@ -305,12 +324,12 @@ function _validate_hazard(hz::ChangepointDiffusion, B::Int)
     return nothing
 end
 
-function _validate_hazard_inputs(hz::ChangepointDiffusion, uz, tsteps, onset)
+function _validate_hazard_inputs(hz::ChangepointDiffusion, uz, tsteps, onset, until)
     size(hz.W, 2) > 0 || return nothing
     for n in eachindex(uz)
-        o = _onset_of(onset, n)
-        o < tsteps[n] || continue
-        used = view(uz[n], :, o:(tsteps[n] - 1))
+        from = _change_window(_onset_of(onset, n), _until_of(until, n), tsteps[n] - 1)
+        isempty(from) && continue
+        used = view(uz[n], :, from)
         all(isapprox.(used, view(used, :, 1:1); atol=sqrt(eps(eltype(used))))) || throw(
             ArgumentError(
                 "uz changes within trial $n. The inputs of a ChangepointDiffusion set " *
@@ -334,23 +353,32 @@ function _reorder_branches!(hz::ChangepointDiffusion, order::AbstractVector{Int}
 end
 
 function _changepoint_logpriors(
-    hz::ChangepointDiffusion{T}, uz::AbstractMatrix{T}, tsteps::Int, branch::Int, onset::Int
+    hz::ChangepointDiffusion{T},
+    uz::AbstractMatrix{T},
+    tsteps::Int,
+    branch::Int,
+    onset::Int;
+    until::Union{Nothing,Int}=nothing,
 ) where {T<:Real}
-    steps, B = tsteps - onset, length(hz.a)
+    B = length(hz.a)
     logp = fill(T(-Inf), tsteps - 1, B)
-    steps > 0 || return logp, zero(T)
+    from = _change_window(onset, until, tsteps - 1)
+    isempty(from) && return logp, zero(T)
     v = hz.v0 .+ hz.W * view(uz, :, onset)
     since, logp0 = first_passage_logprior(
-        hz.a ./ sqrt(hz.dt), v .* sqrt(hz.dt), steps; branches=_open_branches(branch, B)
+        hz.a ./ sqrt(hz.dt),
+        v .* sqrt(hz.dt),
+        length(from);
+        branches=_open_branches(branch, B),
     )
-    logp[onset:end, :] .= since
+    logp[from, :] .= since
     return logp, logp0
 end
 
 #= Trials with the same drift inputs `u` and the same possible branches have the same
 prior, so the M-step needs only the sums of their posteriors: `change[s, j]` for a
 change to branch `j` in step `s` after the onset, and `none[s]` for no change in the
-trials that end `s` steps after the onset. =#
+trials that can change for `s` steps after the onset. =#
 struct _DiffusionGroup{T<:Real}
     u::Vector{T}
     branches::UnitRange{Int}
@@ -359,16 +387,17 @@ struct _DiffusionGroup{T<:Real}
 end
 
 function _diffusion_groups(
-    uz::AbstractVector{<:AbstractMatrix{T}}, branch, onset, w, w0
+    uz::AbstractVector{<:AbstractMatrix{T}}, branch, onset, w, w0; until=nothing
 ) where {T<:Real}
     groups, found = _DiffusionGroup{T}[], Dict{Tuple{Vector{T},Int},Int}()
-    longest = maximum(n -> size(w[n], 1) - _onset_of(onset, n) + 1, eachindex(w))
+    window(n) = _change_window(_onset_of(onset, n), _until_of(until, n), size(w[n], 1))
+    longest = maximum(length ∘ window, eachindex(w))
     for n in eachindex(w)
-        o = _onset_of(onset, n)
-        steps = size(w[n], 1) - o + 1
+        from = window(n)
+        steps = length(from)
         steps > 0 || continue
         B, known = size(w[n], 2), _branch_of(branch, n)
-        key = (uz[n][:, o], known)
+        key = (uz[n][:, first(from)], known)
         g = get!(found, key) do
             new = _DiffusionGroup{T}(
                 key[1],
@@ -379,13 +408,13 @@ function _diffusion_groups(
             push!(groups, new)
             length(groups)
         end
-        groups[g].change[1:steps, :] .+= view(w[n], o:(o + steps - 1), :)
+        groups[g].change[1:steps, :] .+= view(w[n], from, :)
         groups[g].none[steps] += w0[n]
     end
     return groups
 end
 
-# The M-step skips the quadrature for a change with less posterior mass than this.
+# The M-step skips the prior's evaluation for a change with less posterior mass than this.
 const _NEGLIGIBLE_MASS = 1e-12
 
 #= The objective and its gradient in `θ`. Each column of `θ` is one branch's
@@ -403,12 +432,12 @@ function _diffusion_objective(
     tforeach(eachindex(groups); scheduler=:dynamic) do g
         group = groups[g]
         v = (view(θ, 2, :) .+ view(θ, 3:size(θ, 1), :)' * group.u) .* root
-        ws = _FirstPassageWorkspace(T, B)
+        race = _Race(a, v, group.branches)
         function add!(weight, logp)
             values[g] += weight * logp
             for l in group.branches
-                slopes[1, l, g] += weight * ws.da[l] * a[l]
-                slopes[2, l, g] += weight * ws.dv[l] * root
+                slopes[1, l, g] += weight * race.da[l] * a[l]
+                slopes[2, l, g] += weight * race.dv[l] * root
             end
             return nothing
         end
@@ -416,11 +445,11 @@ function _diffusion_objective(
             for j in group.branches
                 weight = group.change[s, j]
                 weight > _NEGLIGIBLE_MASS || continue
-                add!(weight, _first_passage_step!(ws, a, v, group.branches, j, s))
+                add!(weight, _first_passage_step!(race, j, s))
             end
             weight = group.none[s]
             weight > _NEGLIGIBLE_MASS || continue
-            add!(weight, _no_passage!(ws, a, v, group.branches, s))
+            add!(weight, _no_passage!(race, s))
         end
         return nothing
     end
@@ -471,10 +500,11 @@ function _changepoint_hazard_mstep!(
     onset,
     w,
     w0;
+    until=nothing,
     max_iter::Int=50,
 ) where {T<:Real}
     hz.fit || return hz
-    groups = _diffusion_groups(uz, branch, onset, w, w0)
+    groups = _diffusion_groups(uz, branch, onset, w, w0; until)
     isempty(groups) && return hz
     shape = (2 + size(hz.W, 2), length(hz.a))
     θ = Matrix{T}(vcat(log.(hz.a)', hz.v0', hz.W'))

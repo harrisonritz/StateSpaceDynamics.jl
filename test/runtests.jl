@@ -658,6 +658,7 @@ using SSDTest
             test_changepoint_lds_without_a_change_is_the_lds()
             test_changepoint_em_never_falls()
             test_changepoint_statistics_give_the_likelihoods_gradient()
+            test_changepoint_shrinkage()
             test_changepoint_recovers_the_change()
             test_changepoint_recovers_a_diffusion()
             test_changepoint_options()
@@ -670,6 +671,11 @@ using SSDTest
             test_kernel_changepoint_bound_is_the_integral()
             test_kernel_changepoint_em_never_falls()
             test_kernel_changepoint_gauge()
+            test_kernel_changepoint_shrinkage()
+            test_kernel_changepoint_shrinkage_is_one_lds()
+            test_kernel_changepoint_shrinkage_charges_the_regimes_alike()
+            test_kernel_changepoint_shrinkage_keeps_the_priors()
+            test_kernel_changepoint_shrinkage_keeps_the_regimes()
             test_kernel_changepoint_recovers_the_change()
             test_kernel_changepoint_options()
         end
@@ -893,6 +899,9 @@ using SSDTest
         @testset "Changepoint E-step" begin
             test_changepoint_logprior()
             test_first_passage_logprior()
+            test_first_passage_narrow()
+            test_first_passage_derivatives()
+            test_changepoint_window()
             test_diffusion_mstep()
             test_changepoint_chunk_is_exact()
         end

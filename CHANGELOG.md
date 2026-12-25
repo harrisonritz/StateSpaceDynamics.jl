@@ -18,10 +18,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     posterior of each trial's change.
   - The prior over the change is a logistic hazard per bin (`ChangepointHazard`), or
     the first passage of a diffusion to a bound (`ChangepointDiffusion`), whose time
-    is inverse Gaussian. With several regimes the diffusions race. Either prior takes
-    inputs `uz` that differ from trial to trial; a diffusion's inputs set its drift.
-  - `branch` names the regime to which a trial can change, when it is known. `onset`
-    is the first bin from which a trial can change.
+    is inverse Gaussian. With several regimes the diffusions race. The probabilities of
+    the bins sum to one also for diffusions that arrive within a small part of a bin.
+    Either prior takes inputs `uz` that differ from trial to trial; a diffusion's inputs
+    set its drift.
+  - `branch` names the regime to which a trial can change, when it is known. `onset` is
+    the first bin from which a trial can change and `until` the last, for each trial or
+    one for all; `fit!` takes those of held-out trials as `onset_test` and `until_test`.
+  - `fit!(...; shrink=(; within, inputs))` pulls the regimes' dynamics towards each
+    other in every M-step, and their input weights more strongly, when the data do not
+    determine each regime's own. With kernel priors on the dynamics, such a fit charges
+    every regime's transitions for the parameters' uncertainty as one LDS's would be, so
+    that a regime with few transitions does not die out for that reason. In the update of
+    hyperparameters that the regimes share, each counts by its share of the transitions.
+    A warning says when an M-step's common input weights did not converge.
   - The state is continuous at the change by default. With a `ChangepointJump` it is
     displaced (`:kick`) or drawn anew (`:reset`).
   - The shared emission may be a constrained or kernel-prior one, and the regimes'
