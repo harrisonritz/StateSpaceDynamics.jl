@@ -292,7 +292,19 @@ end
 # times reaches a step of about 1e-3, below which stalls are numerical.
 const _VI_MAX_BACKTRACKS = 10
 
+function _vi_symmetrize_covariances!(P)
+    # The selected inverse is symmetric in exact arithmetic. Roundoff in its
+    # backward recursion can leave different triangles; packed emission rates
+    # read the lower triangle whereas pooled statistics read the upper one.
+    # Match the Laplace smoother's convention before either consumes a block.
+    for t in axes(P, 3)
+        Symmetrize!(view(P, :, :, t))
+    end
+    return P
+end
+
 function _vi_store_covariances!(fs, P, Plag, entropy)
+    _vi_symmetrize_covariances!(P)
     nt = size(P, 3)
     fs.entropy = entropy
     if is_compact(fs)
@@ -388,6 +400,7 @@ function _vi_optimize!(lds, fs, y, sws, ux, uy, terms, P, Plag; max_iter, tol, w
     if warm
         _vi_assemble_precision!(sws, terms, fs.vi_sites, nt, base)
         ld = block_tridiagonal_inverse_logdet!(P, Plag, sub, diagonal, super, btd)
+        _vi_symmetrize_covariances!(P)
         entropy = gaussian_entropy_from_logdet(ld, n)
         factored = true
     else
@@ -448,6 +461,7 @@ function _vi_optimize!(lds, fs, y, sws, ux, uy, terms, P, Plag; max_iter, tol, w
             ld = block_tridiagonal_inverse_logdet!(
                 candidateP, candidateLag, sub, diagonal, super, btd
             )
+            _vi_symmetrize_covariances!(candidateP)
             # Natural step for the mean, against the candidate precision.
             block_tridiagonal_backsubst!(vec(direction), sub, vec(g), btd, nt)
             @. x = oldx + step * direction

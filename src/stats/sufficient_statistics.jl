@@ -618,12 +618,16 @@ function _aggregate_td_suff_stats!(
     # inside an individual cost epoch (an event-locked step is the common
     # example) while the joint structural objective remains well-defined.
     warn_dyn_rank = !(lds.state_model isa LQRStateModel)
-    suf.dyn_xx[] = pd_gram(
-        copy(Szz_Ab); name="dynamics Gram [x b ux]", warn_on_ridge=warn_dyn_rank
+    _store_moment!(
+        suf,
+        :dyn_xx,
+        copy(Szz_Ab);
+        name="dynamics Gram [x b ux]",
+        warn_on_ridge=warn_dyn_rank,
     )
-    suf.dyn_yy[] = pd_gram(copy(Q_sum); name="dynamics scatter")
-    suf.obs_xx[] = pd_gram(copy(Szz_Cd); name="emission Gram [x d uy]")
-    suf.obs_yy[] = pd_gram(copy(R_sum); name="emission scatter")
+    _store_moment!(suf, :dyn_yy, copy(Q_sum); name="dynamics scatter")
+    _store_moment!(suf, :obs_xx, copy(Szz_Cd); name="emission Gram [x d uy]")
+    _store_moment!(suf, :obs_yy, copy(R_sum); name="emission scatter")
 
     _aggregate_initial_inputs!(suf, tfs, data)
 
@@ -846,14 +850,18 @@ function _aggregate_td_suff_stats_weighted!(
 
     suf.init_yy[] = copy(init_yy)               # see above
     warn_dyn_rank = !(lds.state_model isa LQRStateModel)
-    suf.dyn_xx[] = pd_gram(
+    _store_moment!(
+        suf,
+        :dyn_xx,
         copy(dyn_xx);
         name="regime-weighted dynamics Gram [x b ux]",
         warn_on_ridge=warn_dyn_rank,
     )
-    suf.dyn_yy[] = pd_gram(copy(dyn_yy); name="regime-weighted dynamics scatter")
-    suf.obs_xx[] = pd_gram(copy(obs_xx); name="regime-weighted emission Gram [x d uy]")
-    suf.obs_yy[] = pd_gram(copy(obs_yy); name="regime-weighted emission scatter")
+    _store_moment!(suf, :dyn_yy, copy(dyn_yy); name="regime-weighted dynamics scatter")
+    _store_moment!(
+        suf, :obs_xx, copy(obs_xx); name="regime-weighted emission Gram [x d uy]"
+    )
+    _store_moment!(suf, :obs_yy, copy(obs_yy); name="regime-weighted emission scatter")
 
     _aggregate_initial_inputs!(suf, tfs, data, weights)
 

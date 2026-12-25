@@ -10,6 +10,8 @@ are `nothing`, with explicit finite/singular indicators where appropriate.
 `posterior` may be the training TrialFilterSmooth, or a vector of per-cell
 ones, already computed by the E-step. This adds latent-mean/RMS and emission
 offset-cancellation diagnostics without an additional smoothing pass.
+Positive-definite covariance summaries include log determinants and inverse
+traces, allowing isotropic IW prior terms to be reconstructed from checkpoints.
 """
 function parameter_diagnostics(model; posterior=nothing)
     result = Dict{String,Any}("states" => Any[], "observations" => Any[])
@@ -55,6 +57,10 @@ function _diagnostic_matrix!(row, prefix, matrix; covariance=false)
         row[prefix * "_eig_min"] = _diagnostic_finite(minimum(values))
         row[prefix * "_eig_max"] = _diagnostic_finite(maximum(values))
         row[prefix * "_positive_definite"] = minimum(values) > 0
+        row[prefix * "_logdet"] =
+            minimum(values) > 0 ? _diagnostic_finite(sum(log, values)) : nothing
+        row[prefix * "_trace_inverse"] =
+            minimum(values) > 0 ? _diagnostic_finite(sum(inv, values)) : nothing
         row[prefix * "_condition"] = if minimum(values) > 0
             _diagnostic_finite(maximum(values) / minimum(values))
         else

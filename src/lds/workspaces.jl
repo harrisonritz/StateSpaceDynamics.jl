@@ -259,6 +259,68 @@ mutable struct SufficientStatistics{T<:Real}
     obs_xx::Base.RefValue{DensePDMat{T}}
     obs_xy::Matrix{T}
     obs_yy::Base.RefValue{DensePDMat{T}}
+    # A factorization repair is for solving a regression, not for evaluating
+    # its expected likelihood. Keep original PSD moments only when pd_gram
+    # changes them; ordinary full-rank statistics need no extra stored copy.
+    raw_moments::Dict{Symbol,Tuple{DensePDMat{T},Matrix{T}}}
+end
+
+# Compatibility with the previous positional constructor.
+function SufficientStatistics{T}(
+    init_n,
+    init_xy,
+    init_u0y,
+    init_u0u0,
+    init_yy,
+    dyn_n,
+    dyn_xx,
+    dyn_xy,
+    dyn_yy,
+    obs_n,
+    obs_xx,
+    obs_xy,
+    obs_yy,
+) where {T<:Real}
+    return SufficientStatistics{T}(
+        init_n,
+        init_xy,
+        init_u0y,
+        init_u0u0,
+        init_yy,
+        dyn_n,
+        dyn_xx,
+        dyn_xy,
+        dyn_yy,
+        obs_n,
+        obs_xx,
+        obs_xy,
+        obs_yy,
+        Dict{Symbol,Tuple{DensePDMat{T},Matrix{T}}}(),
+    )
+end
+
+function SufficientStatistics(
+    init_n::T, init_xy::Matrix{T}, args::Vararg{Any,11}
+) where {T<:Real}
+    return SufficientStatistics{T}(init_n, init_xy, args...)
+end
+
+function _moment_matrix(suf::SufficientStatistics, name::Symbol)
+    current = getproperty(suf, name)[]
+    cached = get(suf.raw_moments, name, nothing)
+    return cached !== nothing && cached[1] === current ? cached[2] : current.mat
+end
+
+function _store_moment!(suf::SufficientStatistics, name::Symbol, matrix; kwargs...)
+    raw = copy(matrix)
+    repaired = pd_gram(matrix; kwargs...)
+    if raw == repaired.mat
+        delete!(suf.raw_moments, name)
+    else
+        suf.raw_moments[name] = (repaired, raw)
+    end
+    getproperty(suf, name)[] = repaired
+    return repaired
 end
 
 """

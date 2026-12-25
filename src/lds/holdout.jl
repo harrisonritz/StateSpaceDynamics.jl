@@ -43,7 +43,9 @@ unaffected — and it carries the held-out trace alongside.
   `event="returned"` record describing the parameters actually returned (including
   early-stop restoration). Each record has its own `iteration`; only `event="test"`
   records align with `test_iters`. Training posterior summaries reuse the E-step
-  on LDS/PLDS routes; the final return record and SLDS records contain parameters
+  on LDS/PLDS routes; these routes also save `prior_terms`,
+  `parameter_logprior`, and `train_data_elbo` separately from `train_elbo`.
+  The final return record and SLDS records contain parameters
   only. `test_diagnostics=false` disables collection. `test_callback=record->...`
   receives records immediately, including a record if test scoring throws, so
   callers can persist diagnostics before a fit finishes. Callbacks must not
@@ -220,7 +222,12 @@ the best by more than `min_delta` for `patience` consecutive scored iterations
 and `early_stopping` is on.
 """
 function _holdout_record!(
-    mon::HoldoutMonitor{T}, model, iter::Int; posterior=nothing, train_elbo=nothing
+    mon::HoldoutMonitor{T},
+    model,
+    iter::Int;
+    posterior=nothing,
+    train_elbo=nothing,
+    prior_terms=nothing,
 ) where {T<:Real}
     record = Dict{String,Any}(
         "iteration" => iter,
@@ -230,6 +237,15 @@ function _holdout_record!(
         "diagnostics" =>
             mon.collect_diagnostics ? parameter_diagnostics(model; posterior) : nothing,
     )
+    if prior_terms !== nothing
+        prior = sum(values(prior_terms))
+        record["prior_terms"] = Dict(
+            String(k) => _diagnostic_finite(v) for (k, v) in pairs(prior_terms)
+        )
+        record["parameter_logprior"] = _diagnostic_finite(prior)
+        record["train_data_elbo"] =
+            train_elbo === nothing ? nothing : _diagnostic_finite(train_elbo - prior)
+    end
     # Only an LQR model takes `cost_offset`, so it is passed only when one was given.
     offset = mon.cost_offset === nothing ? (;) : (; cost_offset=mon.cost_offset)
     v = try
@@ -271,6 +287,28 @@ function _holdout_record!(
         end
     end
     return v
+end
+
+# Called at the already-scored training iterate, without another E-step. The
+# grouped path uses the exact prior ownership rule of its fitting objective.
+function _checkpoint_prior_terms(model::LinearDynamicalSystem, sws)
+    return (;
+        state=_state_prior_logdensity(model, sws),
+        observation=_obs_prior_logdensity(model, sws),
+    )
+end
+function _checkpoint_prior_terms(state, grp)
+    return (;
+        state=_grouped_state_prior_logdensity(
+            state.cell_lds, grp.cell_slot, eltype(first(state.cell_lds).state_model.A)
+        ),
+        observation=_grouped_obs_prior_logdensity(
+            first(state.cell_lds),
+            state.cell_lds,
+            grp.cell_slot,
+            eltype(first(state.cell_lds).state_model.A),
+        ),
+    )
 end
 
 function _holdout_diagnostic_record!(mon, record)

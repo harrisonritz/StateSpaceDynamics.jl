@@ -1717,7 +1717,12 @@ function _fit_tridiag_grouped!(
 
         # Held-out score at the same parameters the training ELBO just used.
         _holdout_due(monitor, iter) && _holdout_record!(
-            monitor, lds, iter; posterior=state.cell_tfs, train_elbo=elbos[iter]
+            monitor,
+            lds,
+            iter;
+            posterior=state.cell_tfs,
+            train_elbo=elbos[iter],
+            prior_terms=_checkpoint_prior_terms(state, grp),
         )
         if _holdout_stop(monitor)
             prog !== nothing && finish!(prog)
@@ -1840,8 +1845,14 @@ function _fit_tridiag!(
         elbos[iter] = elbo!(lds, suf, sws_pool[1], total_entropy)
 
         # Held-out score at the same parameters the training ELBO just used.
-        _holdout_due(monitor, iter) &&
-            _holdout_record!(monitor, lds, iter; posterior=tfs, train_elbo=elbos[iter])
+        _holdout_due(monitor, iter) && _holdout_record!(
+            monitor,
+            lds,
+            iter;
+            posterior=tfs,
+            train_elbo=elbos[iter],
+            prior_terms=_checkpoint_prior_terms(lds, sws_pool[1]),
+        )
         if _holdout_stop(monitor)
             prog !== nothing && finish!(prog)
             resize!(elbos, iter)

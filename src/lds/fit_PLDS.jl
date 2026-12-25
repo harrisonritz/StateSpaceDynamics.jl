@@ -1325,8 +1325,14 @@ function _fit_laplace!(
         elbos[iter] = elbo!(plds, suf, tfs, data, sws_pool)
 
         # Held-out score at the same parameters the training ELBO just used.
-        _holdout_due(monitor, iter) &&
-            _holdout_record!(monitor, plds, iter; posterior=tfs, train_elbo=elbos[iter])
+        _holdout_due(monitor, iter) && _holdout_record!(
+            monitor,
+            plds,
+            iter;
+            posterior=tfs,
+            train_elbo=elbos[iter],
+            prior_terms=_checkpoint_prior_terms(plds, sws_pool[1]),
+        )
         if _holdout_stop(monitor)
             prog !== nothing && finish!(prog)
             resize!(elbos, iter)
@@ -1639,7 +1645,12 @@ function _fit_plds_grouped!(
 
         # Held-out score at the same parameters the training ELBO just used.
         _holdout_due(monitor, iter) && _holdout_record!(
-            monitor, plds, iter; posterior=state.cell_tfs, train_elbo=elbos[iter]
+            monitor,
+            plds,
+            iter;
+            posterior=state.cell_tfs,
+            train_elbo=elbos[iter],
+            prior_terms=_checkpoint_prior_terms(state, grp),
         )
         if _holdout_stop(monitor)
             prog !== nothing && finish!(prog)

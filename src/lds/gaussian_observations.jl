@@ -129,11 +129,11 @@ function _gaussian_Q_obs!(
 
     # S_obs = obs_yy - V·obs_xy - obs_xy'·V' + V·obs_xx·V'
     S_obs = sws.elbo.obs_temp
-    copyto!(S_obs, suf.obs_yy[].mat)
+    copyto!(S_obs, _moment_matrix(suf, :obs_yy))
     mul!(S_obs, V, suf.obs_xy, -one(T), one(T))
     mul!(S_obs, transpose(suf.obs_xy), transpose(V), -one(T), one(T))
     V_XX = view(sws.reg.Syz, :, 1:obs_reg_dim)
-    mul!(V_XX, V, suf.obs_xx[].mat)
+    mul!(V_XX, V, _moment_matrix(suf, :obs_xx))
     mul!(S_obs, V_XX, transpose(V), one(T), one(T))
 
     ldiv!(R_U', S_obs)

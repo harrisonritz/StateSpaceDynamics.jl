@@ -121,6 +121,43 @@ end
 function test_gaussian_variational_and_gauge()
     Random.seed!(181026)
     @testset "Gaussian variational inference and affine gauge" begin
+        @testset "Roundoff-asymmetric covariances have one full/packed meaning" begin
+            model = LinearDynamicalSystem(
+                GaussianStateModel(;
+                    A=0.5Matrix{Float64}(I, 2, 2),
+                    b=zeros(2),
+                    Q=Matrix{Float64}(I, 2, 2),
+                    x0=zeros(2),
+                    P0=Matrix{Float64}(I, 2, 2),
+                ),
+                PoissonObservationModel(; C=[1.0 2.0; -1.0 0.5], d=zeros(2)),
+            )
+            # Deliberately distinct triangles expose inconsistent consumers.
+            P = cat([4.0 1.001; 0.999 9.0], [9.0 -0.498; -0.502 4.0]; dims=3)
+            expected = cat([4.0 1.0; 1.0 9.0], [9.0 -0.5; -0.5 4.0]; dims=3)
+            lag = cat(zeros(2, 2), [0.1 0.2; -0.3 0.4]; dims=3)
+            for compact in (false, true)
+                fs = SSD.initialize_FilterSmooth(model, [2]; compact)[1]
+                SSD._vi_store_covariances!(fs, copy(P), lag, 3.0)
+                stored = SSD.smoothed_covariances(fs, zeros(2, 2, 2))
+                @test stored ≈ expected atol = 1e-15
+                @test SSD._lag_covariance_sum(fs) == lag[:, :, 2]
+                @test fs.entropy == 3.0
+                sws = SSD.SmoothWorkspace(Float64, 2, 2, 2)
+                rho = zeros(2, 2)
+                SSD._vi_rho!(rho, model.obs_model, stored, sws)
+                for t in 1:2
+                    @test rho[:, t] ≈
+                        diag(model.obs_model.C * expected[:, :, t] * model.obs_model.C') /
+                          2
+                end
+            end
+            repaired = SSD._vi_symmetrize_covariances!(copy(P))
+            @test repaired ≈ expected atol = 1e-15
+            before = copy(repaired)
+            SSD._vi_symmetrize_covariances!(repaired)
+            @test repaired == before
+        end
         @testset "MAP trajectory preserved, including grouped/composite priors" begin
             for grouped in (false, true), composite in (false, true)
                 model, y, ux, uy = _vi_fixture(; grouped, composite)

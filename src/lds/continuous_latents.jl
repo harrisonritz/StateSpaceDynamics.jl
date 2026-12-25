@@ -596,12 +596,12 @@ function Q_state!(
     end
 
     S_trans = sws.elbo.temp                 # reuse (S_init no longer needed)
-    copyto!(S_trans, suf.dyn_yy[].mat)
+    copyto!(S_trans, _moment_matrix(suf, :dyn_yy))
     mul!(S_trans, W, suf.dyn_xy, -one(T), one(T))
     mul!(S_trans, transpose(suf.dyn_xy), transpose(W), -one(T), one(T))
     # S_trans += W · dyn_xx · W'
     W_XX = view(sws.reg.Sxz, :, 1:dyn_reg_dim)
-    mul!(W_XX, W, suf.dyn_xx[].mat)
+    mul!(W_XX, W, _moment_matrix(suf, :dyn_xx))
     mul!(S_trans, W_XX, transpose(W), one(T), one(T))
 
     ldiv!(Q_U', S_trans)
