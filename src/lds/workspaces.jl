@@ -305,8 +305,17 @@ function SufficientStatistics(
     return SufficientStatistics{T}(init_n, init_xy, args...)
 end
 
+# The repairable moments: the four Gram / scatter matrices held as PDMats.
+function _moment_ref(suf::SufficientStatistics, name::Symbol)
+    name === :dyn_xx && return suf.dyn_xx
+    name === :dyn_yy && return suf.dyn_yy
+    name === :obs_xx && return suf.obs_xx
+    name === :obs_yy && return suf.obs_yy
+    throw(ArgumentError("`$name` is not a PDMat moment of SufficientStatistics"))
+end
+
 function _moment_matrix(suf::SufficientStatistics, name::Symbol)
-    current = getproperty(suf, name)[]
+    current = _moment_ref(suf, name)[]
     cached = get(suf.raw_moments, name, nothing)
     return cached !== nothing && cached[1] === current ? cached[2] : current.mat
 end
@@ -319,7 +328,7 @@ function _store_moment!(suf::SufficientStatistics, name::Symbol, matrix; kwargs.
     else
         suf.raw_moments[name] = (repaired, raw)
     end
-    getproperty(suf, name)[] = repaired
+    _moment_ref(suf, name)[] = repaired
     return repaired
 end
 
